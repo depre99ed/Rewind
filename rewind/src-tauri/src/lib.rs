@@ -2,6 +2,7 @@
 
 mod admin;
 mod amis;
+mod compteur;
 mod medal;
 mod ram;
 mod audio;
@@ -3189,6 +3190,8 @@ pub fn run() {
             admin::watch();
             // Partage entre amis : relève de la boîte (seulement si l'utilisateur l'a activé)
             amis::start(handle.clone());
+            // Compteur d'utilisateurs anonyme : un signal par jour (numéro au hasard, version, Windows, encodeur, langue)
+            compteur::start(handle.clone());
             // Présence Discord (comme Medal ou Spotify), par le canal local de l'application Discord
             discord::start(handle.clone());
             // Nouveau logo : icône des raccourcis déjà créés (Bureau, Démarrer, barre des tâches)

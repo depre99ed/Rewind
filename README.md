@@ -117,10 +117,16 @@ Au lancement d'un jeu, un petit bandeau de 6 secondes te rappelle ces raccourcis
 ## Confidentialité
 
 Tes clips sont rangés dans `Vidéos\Rewind\<jeu>\`. Les réglages et le journal sont dans `%LOCALAPPDATA%\com.rewind.app\`.
-Rewind ne se connecte à Internet que dans deux cas :
+Rewind ne se connecte à Internet que dans ces cas :
 
 - pour chercher une mise à jour, sur la page des versions de ce dépôt ;
-- pour envoyer un clip à un webhook Discord, si tu en as configuré un.
+- pour envoyer un clip à un webhook Discord, si tu en as configuré un ;
+- pour le partage de clips entre amis, seulement si tu l'actives ;
+- pour compter les utilisateurs : un signal anonyme par jour, qui contient un numéro tiré au hasard à la première ouverture,
+  la version de Rewind, « Windows 10 » ou « Windows 11 », la marque de l'encodeur vidéo (Nvidia, AMD, Intel ou processeur)
+  et la langue de l'appli. Rien d'autre : ni nom, ni adresse IP conservée, ni modèle de PC, ni écran, ni jeux, ni clips.
+  Le numéro n'est pas lié à ton PC et disparaît si tu effaces les données de Rewind. Le code du guichet est dans
+  [`rewind/partage`](rewind/partage) et le contenu exact du signal dans `rewind/src-tauri/src/compteur.rs`.
 
 ## Pour les développeurs
 

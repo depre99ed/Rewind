@@ -95,6 +95,8 @@ struct Capture {
     width: u32,
     height: u32,
     fps: u32,
+    /// Image prise par Desktop Duplication (ddagrab, sans cadre jaune) au lieu de Windows Graphics Capture
+    dda: bool,
 }
 
 fn stop_child(child: &mut Child) {
@@ -182,6 +184,30 @@ fn load_fallback(key: &str) -> u8 {
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     let fresh = v["since"].as_f64().is_some_and(|t| util::now() - t < 30.0 * 86_400.0);
     if v["key"].as_str() == Some(key) && fresh { v["level"].as_u64().unwrap_or(0).min(1) as u8 } else { 0 }
+}
+
+/// Windows 10 (jusqu'au build 19045) n'a pas `IsBorderRequired` : disponible à partir du build 20348 seulement.
+const DDA_BELOW_BUILD: u32 = 20348;
+
+fn dda_file() -> PathBuf {
+    util::data_dir().join("capture-dda-repli.json")
+}
+
+/// Desktop Duplication a-t-il déjà échoué sur cette carte et ce pilote il y a moins de 30 jours ?
+fn load_dda_failed(key: &str) -> bool {
+    let Ok(text) = fs::read_to_string(dda_file()) else { return false };
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    v["key"].as_str() == Some(key) && v["since"].as_f64().is_some_and(|t| util::now() - t < 30.0 * 86_400.0)
+}
+
+fn save_dda_failed(key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    let v = serde_json::json!({ "key": key, "since": util::now() });
+    if fs::write(dda_file(), v.to_string()).is_ok() {
+        log::info!("Desktop Duplication : échec mémorisé pour ce PC (nouvel essai dans 30 jours ou après un changement de pilote)");
+    }
 }
 
 fn save_fallback(key: &str, level: u8) {
@@ -286,6 +312,9 @@ pub struct Recorder {
     /// Encodeur + carte graphique + pilote pour lesquels `fallback` a été chargé (vide : à relire)
     fallback_key: String,
     early_crashes: u32,
+    /// Desktop Duplication a planté deux fois avant la 1re image : retour à Windows Graphics Capture (avec son cadre
+    /// jaune sous Windows 10) pour le reste de la session ; mémorisé 30 jours pour cette carte et ce pilote
+    dda_failed: bool,
     /// Dernier grand ménage (mémoire RAM non listée, dossiers de session) : toutes les 5 s suffisent
     last_sweep: Instant,
     /// Secondes passées par la boucle du moteur à attendre son verrou depuis le dernier passage
@@ -352,6 +381,7 @@ impl Recorder {
             fallback: 0,
             fallback_key: String::new(),
             early_crashes: 0,
+            dda_failed: false,
             last_sweep: Instant::now(),
             lock_wait: 0.0,
             restart_after_hold: false,
@@ -533,6 +563,7 @@ impl Recorder {
         // FFmpeg a-t-il quitté ?
         let mut crashed = false;
         let mut early = false;
+        let mut dda_early = false;
         if let Some(c) = self.capture.as_mut() {
             let video_exit = c.child.try_wait().ok().flatten().map(|s| ("image", s, "ffmpeg.log"));
             let audio_exit = c.audio_child.as_mut().and_then(|a| a.try_wait().ok().flatten()).map(|s| ("son", s, "ffmpeg-audio.log"));
@@ -547,7 +578,8 @@ impl Recorder {
                 crashed = true;
                 // Seul le FFmpeg de l'IMAGE juge l'encodeur : une panne du son ne doit pas le déclasser (audit
                 // Windows 10 / AMD du 2026-11-25)
-                early = which == "image" && !c.got_video && c.encoder != "libx264";
+                early = which == "image" && !c.got_video && (c.encoder != "libx264" || c.dda);
+                dda_early = early && c.dda;
             }
         }
         if crashed {
@@ -558,7 +590,16 @@ impl Recorder {
             // si ça recommence, on espace les essais pour ne pas boucler
             self.next_retry = Instant::now()
                 + if self.failures <= 2 { Duration::from_millis(200) } else { Duration::from_secs((2 * self.failures as u64).min(30)) };
-            if self.early_crashes >= 2 && self.fallback < 2 {
+            if self.early_crashes >= 2 && dda_early {
+                // Desktop Duplication d'abord (c'est lui le plus récent) : retour à Windows Graphics Capture,
+                // l'encodeur n'est pas déclassé pour autant
+                self.dda_failed = true;
+                save_dda_failed(&self.fallback_key);
+                self.early_crashes = 0;
+                self.failures = 0;
+                self.next_retry = Instant::now();
+                log::warn!("Desktop Duplication plante avant la première image : retour à Windows Graphics Capture (cadre jaune sous Windows 10)");
+            } else if self.early_crashes >= 2 && self.fallback < 2 {
                 self.fallback += 1;
                 self.early_crashes = 0;
                 self.failures = 0;
@@ -832,10 +873,19 @@ impl Recorder {
             let m = self.monitor().context("Aucun écran trouvé")?;
             format!("hmonitor={}", m.handle)
         };
-        let source = format!(
-            "gfxcapture={target}:max_framerate={capture_fps}:capture_cursor={}:width={width}:height={height}:resize_mode=scale_aspect",
-            u8::from(s.show_cursor)
-        );
+        // Windows 10 : Windows Graphics Capture dessine un cadre jaune autour de l'écran filmé, impossible à
+        // masquer avant le build 20348 (Windows 11). Desktop Duplication (ddagrab) n'en a pas, sans injection.
+        let dda = self.dda_output(&self.fallback_key);
+        let native = self.output_size(0);
+        let dda_scaled = dda.is_some() && (width, height) != native;
+        let source = if let Some(output) = dda {
+            format!("ddagrab=output_idx={output}:framerate={capture_fps}:draw_mouse={}", u8::from(s.show_cursor))
+        } else {
+            format!(
+                "gfxcapture={target}:max_framerate={capture_fps}:capture_cursor={}:width={width}:height={height}:resize_mode=scale_aspect",
+                u8::from(s.show_cursor)
+            )
+        };
 
         self.session_counter += 1;
         let session = self.session_counter;
@@ -863,7 +913,13 @@ impl Recorder {
             vf.push_str(",panne_simulee_rewind");
         }
         let upload = if self.fallback == 1 && encoder != "libx264" { Some(ffmpeg::COPY_FILTER) } else { ffmpeg::upload_filter(&encoder) };
-        if let Some(f) = upload {
+        if dda_scaled {
+            // ddagrab ne redimensionne pas, et les filtres de réduction sur la carte (scale_d3d11, scale_cuda) ont
+            // échoué à l'essai (texture refusée, contexte CUDA introuvable) : l'image est copiée en mémoire puis
+            // réduite par le processeur. Sans réduction (résolution native), tout reste sur la carte.
+            let format = if encoder == "libx264" { "yuv420p" } else { "nv12" };
+            vf.push_str(&format!(",hwdownload,format=bgra,scale={width}:{height}:flags=bilinear,format={format}"));
+        } else if let Some(f) = upload {
             vf.push(',');
             vf.push_str(f);
         }
@@ -973,8 +1029,9 @@ impl Recorder {
             audio_child = Some(a);
         }
         log::info!(
-            "capture démarrée : {encoder}{} {width}x{height}@{fps} {n} pistes audio, tampon {}",
-            if upload == Some(ffmpeg::COPY_FILTER) && encoder != "libx264" { " (images copiées)" } else { "" },
+            "capture démarrée : {encoder}{}{} {width}x{height}@{fps} {n} pistes audio, tampon {}",
+            if dda_scaled || (upload == Some(ffmpeg::COPY_FILTER) && encoder != "libx264") { " (images copiées)" } else { "" },
+            if dda.is_some() { " [Desktop Duplication, sans cadre jaune]" } else { "" },
             if ram_video.is_some() { "en RAM" } else { "sur le disque" }
         );
         Ok(Capture {
@@ -998,7 +1055,35 @@ impl Recorder {
             width,
             height,
             fps,
+            dda: dda.is_some(),
         })
+    }
+
+    /// Sortie de Desktop Duplication à filmer à la place de Windows Graphics Capture, ou `None` pour garder ce dernier.
+    /// Seulement sous Windows 10 (build < 20348, où le cadre jaune ne peut pas être masqué) ; Windows 11 ne change pas.
+    /// `REWIND_FORCE_DDA=1` / `REWIND_NO_DDA=1` : forcer / interdire (essais).
+    fn dda_output(&self, key: &str) -> Option<u32> {
+        if std::env::var_os("REWIND_NO_DDA").is_some() {
+            return None;
+        }
+        let build = util::windows_build();
+        if std::env::var_os("REWIND_FORCE_DDA").is_none() && !(build != 0 && build < DDA_BELOW_BUILD) {
+            return None;
+        }
+        if self.dda_failed || load_dda_failed(key) {
+            log::info!("Desktop Duplication a déjà échoué sur ce PC : Windows Graphics Capture");
+            return None;
+        }
+        let monitor = self.monitor()?;
+        match util::dxgi_output_of(monitor.handle) {
+            // Adapteur 0 = celui que FFmpeg ouvre par défaut. Un écran branché sur une autre carte (portable hybride)
+            // reste sur l'ancienne capture plutôt que de risquer un échec.
+            Some((0, output)) => Some(output),
+            other => {
+                log::info!("Desktop Duplication non utilisé : écran {:?} (adapteur, sortie)", other);
+                None
+            }
+        }
     }
 
     pub fn status(&self) -> Status {

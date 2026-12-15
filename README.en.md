@@ -119,10 +119,16 @@ When a game starts, a small 6-second banner reminds you of these hotkeys.
 ## Privacy
 
 Your clips are stored in `Videos\Rewind\<game>\`. Settings and the log are in `%LOCALAPPDATA%\com.rewind.app\`.
-Rewind only goes online in two cases:
+Rewind only goes online in these cases:
 
 - to check for updates, on this repository's releases page;
-- to send a clip to a Discord webhook, if you set one up.
+- to send a clip to a Discord webhook, if you set one up;
+- for sharing clips with friends, only if you turn it on;
+- to count users: one anonymous signal per day, containing a random number made on first launch, the Rewind version,
+  "Windows 10" or "Windows 11", the brand of the video encoder (Nvidia, AMD, Intel or processor) and the app language.
+  Nothing else: no name, no stored IP address, no PC model, no screen, no games, no clips. The number is not tied to
+  your PC and disappears if you delete Rewind's data. The server code is in [`rewind/partage`](rewind/partage) and the
+  exact content of the signal in `rewind/src-tauri/src/compteur.rs`.
 
 ## For developers
 

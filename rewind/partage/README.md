@@ -53,3 +53,17 @@ node test/essai.mjs https://rewind-partage.rewind-clips.workers.dev   # même te
 ```powershell
 npx.cmd --yes wrangler@4.162.0 d1 execute rewind-amis --remote --command "SELECT * FROM reports ORDER BY created DESC LIMIT 20"
 ```
+
+## Compteur d'utilisateurs anonyme (2026-12-15)
+
+- `POST /v1/ping` (sans signature) : un signal par jour et par installation. Corps : `{ id, v, os, gpu, lang }` seulement ;
+  `id` = 32 caractères hexadécimaux tirés au hasard par Rewind (jamais dérivés du PC), `v` = version, `os` = `10` ou `11`,
+  `gpu` = `nvidia` / `amd` / `intel` / `cpu` (marque de l'encodeur, jamais le modèle), `lang` = `fr` ou `en`. Toute autre valeur devient `?`,
+  les champs inconnus sont ignorés. Table `installs` (`migrations/0004_compteur.sql`) : des jours (AAAA-MM-JJ), pas d'heure, pas d'adresse IP.
+  Les nouveaux numéros sont limités à 40 par jour et par adresse (empreinte du jour tronquée dans `ip_limits`, pas l'adresse).
+- Page privée **`/admin`** (HTML sans données) + `GET /v1/admin/stats` (en-tête `Authorization: Bearer <jeton>`). Le jeton est un secret :
+  `npx.cmd --yes wrangler@4.162.0 secret put ADMIN_TOKEN` (24 caractères au moins). Sans secret, `/admin` et les statistiques répondent 404.
+- Côté Rewind : `src-tauri/src/compteur.rs` (fil « compteur », 2 min après le démarrage puis chaque jour ; jamais en version de développement
+  ni avec `REWIND_DATA_DIR`, sauf `REWIND_PING_URL`). Le fichier `compteur.json` du dossier de données garde le numéro et le dernier jour envoyé.
+- Mise en place sur une base existante, une fois : `npx.cmd --yes wrangler@4.162.0 d1 execute rewind-amis --remote --file migrations/0004_compteur.sql`, puis déployer.
+- Test : `wrangler dev --local --port 8799 --var ADMIN_TOKEN:<24 caractères>` puis `node test/compteur.mjs http://127.0.0.1:8799 <jeton>`.

@@ -5,6 +5,8 @@
 // Le guichet vérifie la signature, l'amitié et les quotas, garde les clips dans R2 le temps
 // qu'ils soient relevés (supprimés dès réception, au plus tard 7 jours) et ne stocke rien d'autre
 // qu'un pseudo, un code ami, les liens d'amitié et la liste des envois.
+// Compteur anonyme (POST /v1/ping, page /admin) : un numéro au hasard par installation + version de Rewind,
+// Windows 10/11, marque de l'encodeur, langue. Aucun compte, aucune adresse IP gardée.
 //
 // Signature d'une demande : en-têtes
 //   x-rewind-id   identifiant de l'utilisateur
@@ -14,9 +16,13 @@
 // L'empreinte est recalculée ici pour les petits corps JSON ; pour les morceaux de vidéo elle n'est
 // pas recalculée (trop coûteux), l'empreinte du fichier entier est vérifiée par le destinataire.
 
+import { ADMIN_HTML } from "./admin";
+
 export interface Env {
   DB: D1Database;
   CLIPS: R2Bucket;
+  /** Jeton de la page /admin (secret : `wrangler secret put ADMIN_TOKEN`). Absent = page et statistiques désactivées. */
+  ADMIN_TOKEN?: string;
 }
 
 type User = { id: string; pubkey: string; name: string; code: string; sent_day: string; sent_bytes: number; last_seen: number; avatar: number; show_online: number; recovery: string | null };
@@ -619,6 +625,113 @@ async function deleteUser(env: Env, id: string) {
 }
 
 // ---------------------------------------------------------------------------
+// Compteur d'utilisateurs anonyme
+// ---------------------------------------------------------------------------
+// Un signal par jour et par installation : un numéro tiré au hasard (jamais dérivé du PC) et quatre étiquettes
+// larges (version de Rewind, Windows 10/11, marque de l'encodeur, langue). Rien d'autre n'est lu ni gardé :
+// ni adresse IP (seulement une empreinte du jour pour limiter les abus), ni heure précise (des jours).
+
+const PING = {
+  newPerIpDay: 40, // nouveaux numéros acceptés par adresse et par jour (anti-gonflage)
+  maxBody: 512,
+};
+const PING_OS = ["10", "11"];
+const PING_GPU = ["nvidia", "amd", "intel", "cpu"];
+const PING_LANG = ["fr", "en"];
+
+async function ping(req: Request, env: Env, body: any): Promise<Response> {
+  const id = String(body.id ?? "");
+  if (!/^[0-9a-f]{32}$/.test(id)) throw new Fail(400, "bad_id");
+  const version = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(String(body.v ?? "")) ? String(body.v) : "?";
+  const os = PING_OS.includes(String(body.os)) ? String(body.os) : "?";
+  const gpu = PING_GPU.includes(String(body.gpu)) ? String(body.gpu) : "?";
+  const lang = PING_LANG.includes(String(body.lang)) ? String(body.lang) : "?";
+  const day = today();
+
+  // Déjà connu : on met à jour seulement si quelque chose a changé (un jour de plus, une nouvelle version…)
+  const done = await env.DB.prepare(
+    "UPDATE installs SET last_day = ?2, version = ?3, os = ?4, gpu = ?5, lang = ?6 WHERE id = ?1 AND (last_day != ?2 OR version != ?3 OR os != ?4 OR gpu != ?5 OR lang != ?6)",
+  )
+    .bind(id, day, version, os, gpu, lang)
+    .run();
+  if (done.meta.changes > 0) return json({ ok: true });
+  if (await env.DB.prepare("SELECT 1 FROM installs WHERE id = ?").bind(id).first()) return json({ ok: true });
+
+  // Nouveau numéro : limite par adresse, sans garder l'adresse (empreinte du jour, tronquée)
+  const ip = req.headers.get("cf-connecting-ip") ?? "?";
+  const key = "p:" + (await sha256hex(new TextEncoder().encode(`${ip}|${day}|rewind-compteur`))).slice(0, 16);
+  const row = await env.DB.prepare("SELECT count FROM ip_limits WHERE ip = ? AND day = ?").bind(key, day).first<{ count: number }>();
+  if ((row?.count ?? 0) >= PING.newPerIpDay) throw new Fail(429, "too_many");
+  await env.DB.prepare("INSERT INTO ip_limits (ip, day, count) VALUES (?, ?, 1) ON CONFLICT (ip, day) DO UPDATE SET count = count + 1").bind(key, day).run();
+  await env.DB.prepare("INSERT INTO installs (id, first_day, last_day, version, os, gpu, lang) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING")
+    .bind(id, day, version, os, gpu, lang)
+    .run();
+  return json({ ok: true });
+}
+
+const dayOffset = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+
+/** Comparaison en temps constant du jeton envoyé avec le secret. */
+async function sameToken(given: string, secret: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const a = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(given)));
+  const b = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(secret)));
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function adminStats(req: Request, env: Env): Promise<Response> {
+  const secret = env.ADMIN_TOKEN;
+  if (!secret || secret.length < 24) throw new Fail(404, "not_found"); // pas de jeton réglé : rien n'existe
+  const given = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  if (!(await sameToken(given, secret))) throw new Fail(401, "unauthorized");
+
+  const d1 = dayOffset(0);
+  const d7 = dayOffset(6);
+  const d30 = dayOffset(29);
+  const counts = await env.DB.prepare("SELECT COUNT(*) AS total, MIN(first_day) AS since, COALESCE(SUM(last_day >= ?1), 0) AS a1, COALESCE(SUM(last_day >= ?2), 0) AS a7, COALESCE(SUM(last_day >= ?3), 0) AS a30 FROM installs")
+    .bind(d1, d7, d30)
+    .first<{ total: number; since: string | null; a1: number; a7: number; a30: number }>();
+  const fresh = (await env.DB.prepare("SELECT first_day AS day, COUNT(*) AS n FROM installs WHERE first_day >= ? GROUP BY first_day").bind(d30).all<{ day: string; n: number }>()).results;
+  const byDay = new Map(fresh.map((r) => [r.day, r.n]));
+  const newPerDay = Array.from({ length: 30 }, (_, i) => {
+    const day = dayOffset(29 - i);
+    return { day, n: byDay.get(day) ?? 0 };
+  });
+  const split = async (col: "version" | "os" | "gpu" | "lang") =>
+    (await env.DB.prepare(`SELECT ${col} AS k, COUNT(*) AS n FROM installs WHERE last_day >= ? GROUP BY ${col} ORDER BY n DESC, k DESC`).bind(d30).all<{ k: string; n: number }>()).results;
+  return new Response(
+    JSON.stringify({
+      total: counts?.total ?? 0,
+      since: counts?.since ?? null,
+      active1: counts?.a1 ?? 0,
+      active7: counts?.a7 ?? 0,
+      active30: counts?.a30 ?? 0,
+      newPerDay,
+      versions: await split("version"),
+      os: await split("os"),
+      gpu: await split("gpu"),
+      lang: await split("lang"),
+    }),
+    { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } },
+  );
+}
+
+function adminPage(env: Env): Response {
+  if (!env.ADMIN_TOKEN) throw new Fail(404, "not_found");
+  return new Response(ADMIN_HTML, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex, nofollow",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Aiguillage
 // ---------------------------------------------------------------------------
 
@@ -627,6 +740,8 @@ async function route(req: Request, env: Env): Promise<Response> {
   const p = url.pathname.replace(/\/+$/, "");
   const m = req.method;
   if (m === "GET" && (p === "" || p === "/v1/health")) return json({ ok: true, service: "rewind-partage", version: 1 });
+  if (m === "GET" && p === "/admin") return adminPage(env);
+  if (m === "GET" && p === "/v1/admin/stats") return adminStats(req, env);
 
   // Morceaux de vidéo : lus en flux, sans les garder en mémoire ni recalculer leur empreinte
   const isPart = m === "PUT" && /^\/v1\/shares\/[^/]+\/parts\/\d+$/.test(p);
@@ -636,6 +751,10 @@ async function route(req: Request, env: Env): Promise<Response> {
     body = await req.arrayBuffer();
     const max = p.endsWith("/thumb") ? LIMITS.maxThumb : p.endsWith("/avatar") ? LIMITS.maxAvatar : 64 * 1024;
     if (body.byteLength > max) throw new Fail(413, "body_too_big");
+  }
+  if (m === "POST" && p === "/v1/ping") {
+    if ((body?.byteLength ?? 0) > PING.maxBody) throw new Fail(413, "body_too_big");
+    return ping(req, env, await readJson(body));
   }
   if (m === "POST" && p === "/v1/register") return register(req, env, await readJson(body));
   if (m === "POST" && p === "/v1/recover") return recover(env, await readJson(body));

@@ -603,6 +603,29 @@ pub fn windows_build() -> u32 {
     })
 }
 
+/// (adapteur, sortie) DXGI d'un écran : les numéros qu'attend `ddagrab`. `None` si l'écran n'est pas trouvé.
+pub fn dxgi_output_of(monitor: u64) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY : appels COM sans pointeur brut ; chaque objet est libéré à la fin de sa portée.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut a = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let mut o = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                if let Ok(desc) = output.GetDesc()
+                    && desc.Monitor.0 as usize as u64 == monitor
+                {
+                    return Some((a, o));
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+    }
+    None
+}
+
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn callback(
         monitor: HMONITOR,

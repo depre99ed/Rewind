@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-const DEFAULT_URL: &str = "https://rewind-partage.rewind-clips.workers.dev";
+pub(crate) const DEFAULT_URL: &str = "https://rewind-partage.rewind-clips.workers.dev";
 /// Relève de la boîte quand Rewind est ouvert (et tout de suite sur demande de l'interface)
 const POLL: Duration = Duration::from_secs(120);
 /// … et plus souvent quand la page Amis est affichée (une relève ≈ 1 Ko)

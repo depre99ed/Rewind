@@ -79,3 +79,16 @@ CREATE TABLE IF NOT EXISTS reports (
   reason   TEXT NOT NULL,
   created  INTEGER NOT NULL
 );
+
+-- Compteur d'utilisateurs anonyme (voir migrations/0004_compteur.sql)
+CREATE TABLE IF NOT EXISTS installs (
+  id        TEXT PRIMARY KEY,
+  first_day TEXT NOT NULL,
+  last_day  TEXT NOT NULL,
+  version   TEXT NOT NULL,
+  os        TEXT NOT NULL,
+  gpu       TEXT NOT NULL,
+  lang      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS installs_last ON installs (last_day);
+CREATE INDEX IF NOT EXISTS installs_first ON installs (first_day);

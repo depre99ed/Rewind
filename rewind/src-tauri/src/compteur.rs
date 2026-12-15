@@ -21,8 +21,10 @@ use tauri::{AppHandle, Manager};
 
 /// Attente après le démarrage : Rewind commence par enregistrer, le signal peut attendre.
 const FIRST_DELAY: Duration = Duration::from_secs(120);
-/// Vérification du changement de jour (Rewind reste ouvert des jours entiers) et nouvel essai après un échec.
+/// Vérification du changement de jour (Rewind reste ouvert des jours entiers).
 const EVERY: Duration = Duration::from_secs(30 * 60);
+/// Nouvel essai après un échec (réseau coupé au démarrage, par exemple).
+const RETRY: Duration = Duration::from_secs(5 * 60);
 
 fn file() -> PathBuf {
     util::data_dir().join("compteur.json")
@@ -114,8 +116,9 @@ pub fn start(app: AppHandle) {
         std::thread::sleep(FIRST_DELAY);
         let Some((id, mut last)) = load_or_create() else { return };
         loop {
-            // Jamais pendant une partie : une requête minuscule, mais rien ne doit passer avant le jeu
-            if last != today() && !util::game_active() {
+            // Même pendant une partie : la requête fait quelques centaines d'octets. (0.4.19 attendait la fin du jeu,
+            // puis 30 min : un utilisateur resté dans CS2 n'était jamais compté.)
+            if last != today() {
                 let english = util::english(&app.state::<AppState>().settings.lock().language);
                 let encoder = ffmpeg::pick_encoder("auto");
                 let body = payload(&id, env!("CARGO_PKG_VERSION"), util::windows_build(), &encoder, english);
@@ -124,7 +127,8 @@ pub fn start(app: AppHandle) {
                     save(&id, &last);
                 }
             }
-            std::thread::sleep(EVERY);
+            // Pas encore envoyé aujourd'hui (réseau absent) : nouvel essai bientôt ; sinon on guette le changement de jour
+            std::thread::sleep(if last == today() { EVERY } else { RETRY });
         }
     });
 }

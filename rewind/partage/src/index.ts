@@ -726,7 +726,7 @@ function adminPage(env: Env): Response {
       "cache-control": "no-store",
       "x-robots-tag": "noindex, nofollow",
       "x-content-type-options": "nosniff",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'",
     },
   });
 }

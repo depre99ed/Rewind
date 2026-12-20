@@ -1,6 +1,6 @@
 // État du partage entre amis côté interface : relu à chaque changement annoncé par Rewind (amis.rs).
 import { listen } from "@tauri-apps/api/event";
-import { api, friendError, type FriendsView } from "./api";
+import { api, friendError, type FriendsView, type FriendTransfer } from "./api";
 import { app } from "./state.svelte";
 import { t } from "./i18n.svelte";
 
@@ -39,6 +39,9 @@ class Friends {
     this.started = true;
     await this.reload();
     await listen("friends-changed", () => this.reload());
+    // Progression d'un envoi ou d'une réception (3 à 4 fois par seconde) : seulement ce transfert, au lieu
+    // de relire toute la vue à chaque pas (audit de performances du 2026-12-20)
+    await listen<FriendTransfer>("friends-transfer", (e) => this.transfer(e.payload));
     await listen<{ from: string; title: string }>("friends-new-clip", (e) => {
       app.toast("info", t("{name} t'a envoyé un clip", { name: e.payload.from }), e.payload.title);
     });
@@ -60,6 +63,20 @@ class Friends {
     } finally {
       this.reloading = false;
     }
+  }
+
+  /** Un transfert a avancé : mis à jour sur place (seuls sa barre et son pourcentage se redessinent), dans
+   *  le même ordre que Rewind (store_transfer : le dernier modifié en tête, 30 au plus). */
+  private transfer(tr: FriendTransfer) {
+    // Relecture en cours : elle pourrait ramener un état plus ancien que cette annonce ; on relit encore une fois
+    if (this.reloading) {
+      this.again = true;
+      return;
+    }
+    const v = this.view;
+    if (!v) return;
+    if (v.transfers[0]?.key === tr.key) Object.assign(v.transfers[0], tr);
+    else v.transfers = [tr, ...v.transfers.filter((x) => x.key !== tr.key)].slice(0, 30);
   }
 
   /** Lance une action ; en cas d'erreur, un message clair (et false). */

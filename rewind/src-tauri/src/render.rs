@@ -13,7 +13,11 @@
 //!   recalculées (avant : `zoompan` et crop + scale sur TOUTE la vidéo, même hors effet). Temps d'une image
 //!   dans `perspective` = (in - 1) / i/s (vérifié le 2026-11-23 : `in` vaut 1 pour la première image) ;
 //! - ralentis et accélérés : un seul décodage par morceau (setpts avec une courbe), au lieu d'un morceau
-//!   (une lecture du fichier) par marche de vitesse, ce qui rendait l'export très lent.
+//!   (une lecture du fichier) par marche de vitesse, ce qui rendait l'export très lent ;
+//! - images (textes, touches, calques) : jamais « -loop 1 » (image relue, décodée, convertie à CHAQUE image du
+//!   montage : overlay consomme son entrée même quand `enable` est faux). Image fixe = une seule image en entrée et
+//!   overlay en eof_action=repeat (avec eof_action=pass, elle disparaît après la première image) ; image animée =
+//!   filtre loop après la réduction (vérifié le 2026-12-20 : exports identiques à l'octet près).
 
 use crate::editor::{self, Piece, STUDIO_AUDIO_KBPS};
 use crate::{ffmpeg, util};
@@ -552,17 +556,53 @@ pub fn render_args(spec: &RenderSpec, out_short: u32, fps: u32, kbps: Option<f64
             bail!("Fichier introuvable pour un calque : {}", l.path);
         }
         let (lw, lh) = ((l.w.max(2.0).round() as u32) / 2 * 2, (l.h.max(2.0).round() as u32) / 2 * 2);
+        let (scale_rot, _) = animated(l);
+        // Taille et angle du calque (perspective) : temps = début du calque + n° d'image / i/s
+        let tt = format!("({}+in/{fps})", n(l.at));
+        let (_, _, sx, rx) = layer_exprs(l, &tt);
+        let constant = |e: &str| e.parse::<f64>().is_ok();
+        // Image (tout sauf vidéo et GIF). Avant, chaque image était une entrée « -loop 1 » : relue, décodée,
+        // convertie et réduite en lanczos à CHAQUE image du montage, même hors de son affichage (overlay consomme
+        // son entrée même quand `enable` est faux) ; ~30 entrées de ce genre par seconde de texte animé lettre par
+        // lettre (audit de performances du 2026-12-20). Elle est maintenant décodée et réduite UNE seule fois.
+        let image = !matches!(l.kind.as_str(), "video" | "gif");
+        // Image fixe : ni fondu, ni opacité animée, ni taille / angle qui changent (une position animée ne compte
+        // pas : c'est l'overlay qui la déplace, image par image) → une seule image, répétée par l'overlay
+        let still = image && fade.is_empty() && l.op_kf.len() <= 1 && (!scale_rot || (constant(&sx) && constant(&rx)));
         let k = match l.kind.as_str() {
             "video" => {
                 let len = l.dur * l.speed.clamp(0.25, 4.0);
                 input(&mut args, vec!["-ss".into(), n(l.src_start.max(0.0)), "-t".into(), n(len + 0.1)], &l.path)
             }
             "gif" => input(&mut args, vec!["-ignore_loop".into(), "0".into(), "-t".into(), n(l.dur + 0.2)], &l.path),
-            _ => input(&mut args, vec!["-loop".into(), "1".into(), "-framerate".into(), fps.to_string(), "-t".into(), n(l.dur + 0.2)], &l.path),
+            // Une seule image lue (plus de -loop 1) ; -framerate garde la base de temps d'avant (1 / i/s) pour setpts
+            _ => input(&mut args, vec!["-framerate".into(), fps.to_string()], &l.path),
         };
         let speed = if l.kind == "video" { l.speed.clamp(0.25, 4.0) } else { 1.0 };
-        let (scale_rot, _) = animated(l);
-        let mut chain = format!("[{k}:v]setpts=(PTS-STARTPTS)/{speed:.5}+{}/TB,fps={fps},format=rgba,scale={lw}:{lh}:flags=lanczos", n(l.at));
+        let mut chain = if !image {
+            format!("[{k}:v]setpts=(PTS-STARTPTS)/{speed:.5}+{}/TB,fps={fps},format=rgba,scale={lw}:{lh}:flags=lanczos", n(l.at))
+        } else if still {
+            // Ni setpts ni fps : l'image (horodatée 0) reste affichée par l'overlay (eof_action=repeat, plus bas) et
+            // `enable` borne son affichage, comme avant
+            format!("[{k}:v]format=rgba,scale={lw}:{lh}:flags=lanczos")
+        } else {
+            // Fondu, opacité, taille ou angle animés : ces filtres veulent une image par image du montage. L'image
+            // déjà réduite est répétée en mémoire (filtre loop) au lieu d'être relue et redécodée. Mêmes horodatages
+            // qu'avec « -loop 1 » (N, numéro de l'image, remplace PTS-STARTPTS : 0, 1, 2… dans la base 1 / i/s).
+            // Autant d'images qu'avant (durée + 0,2 s), bornées à la dernière fenêtre d'affichage + 0,2 s (lettres
+            // d'un texte animé : rien n'en est montré ensuite).
+            let span = if l.windows.is_empty() {
+                l.dur
+            } else {
+                (l.windows.iter().map(|w| w.1).fold(f64::NEG_INFINITY, f64::max) - l.at).clamp(0.0, l.dur)
+            };
+            let frames = ((span + 0.2) * fps as f64).round().max(1.0) as u64;
+            format!(
+                "[{k}:v]format=rgba,scale={lw}:{lh}:flags=lanczos,loop=loop={}:size=1:start=0,setpts=(N)/1.00000+{}/TB,fps={fps}",
+                frames - 1,
+                n(l.at)
+            )
+        };
         let opacity = l.opacity.clamp(0.0, 1.0);
         if l.op_kf.len() > 1 {
             let e = piecewise(&l.op_kf, "T");
@@ -574,9 +614,8 @@ pub fn render_args(spec: &RenderSpec, out_short: u32, fps: u32, kbps: Option<f64
         let (ox, oy);
         if scale_rot {
             // Cadre carré fixe assez grand pour la rotation ; la taille et l'angle animés passent par perspective
+            // (taille et angle constants : calculé sur l'image unique d'une image fixe, même résultat)
             let side = ((lw as f64).hypot(lh as f64).ceil() as u32 + 4) / 2 * 2;
-            let tt = format!("({}+in/{fps})", n(l.at));
-            let (sx, rx) = (layer_exprs(l, &tt).2, layer_exprs(l, &tt).3);
             let (hw, hh, c) = (lw as f64 / 2.0, lh as f64 / 2.0, side as f64 / 2.0);
             let corner = |dx: f64, dy: f64, axis: char| -> String {
                 // Point (dx, dy) × échelle, tourné de l'angle, autour du centre du cadre
@@ -598,7 +637,10 @@ pub fn render_args(spec: &RenderSpec, out_short: u32, fps: u32, kbps: Option<f64
             oy = format!("({y})-{}", lh / 2);
         }
         let _ = (s, r);
-        g.push_str(&format!("{chain}[o{li}];[{cur_v}][o{li}]overlay=x='{ox}':y='{oy}':eof_action=pass:enable='{en}'[L{li}];"));
+        // Image fixe : eof_action=repeat (valeur par défaut) garde l'image unique ; sinon l'entrée s'arrête après sa
+        // durée et l'overlay laisse passer la vidéo (eof_action=pass, comme avant)
+        let eof = if still { "" } else { ":eof_action=pass" };
+        g.push_str(&format!("{chain}[o{li}];[{cur_v}][o{li}]overlay=x='{ox}':y='{oy}'{eof}:enable='{en}'[L{li}];"));
         cur_v = format!("L{li}");
         // Son d'une vidéo en incrustation
         if l.kind == "video" && l.volume > 0.001 && ffmpeg::streams(Path::new(&l.path)).iter().any(|s| s.kind == "audio") {
@@ -620,8 +662,12 @@ pub fn render_args(spec: &RenderSpec, out_short: u32, fps: u32, kbps: Option<f64
     {
         let intervals = editor::key_intervals(pieces);
         if !intervals.is_empty() {
-            let k = input(&mut args, vec!["-loop".into(), "1".into(), "-framerate".into(), fps.to_string(), "-t".into(), n(total)], &keys.base);
-            g.push_str(&format!("[{k}:v]format=rgba[kb];[{cur_v}][kb]overlay=x={}:y={}:eof_action=pass[K];", n(keys.x.round()), n(keys.y.round())));
+            // Fond et touches : une seule image lue et convertie par entrée, répétée par l'overlay (eof_action=repeat,
+            // valeur par défaut). Avant : « -loop 1 » sur toute la durée, soit ~20 décodages + conversions par image
+            // du montage, même pour une touche jamais affichée (audit de performances du 2026-12-20). Le fond doit
+            // rester en repeat : avec eof_action=pass il disparaîtrait après la première image.
+            let k = input(&mut args, vec!["-framerate".into(), fps.to_string()], &keys.base);
+            g.push_str(&format!("[{k}:v]format=rgba[kb];[{cur_v}][kb]overlay=x={}:y={}[K];", n(keys.x.round()), n(keys.y.round())));
             cur_v = "K".into();
             for sp in &keys.sprites {
                 let Some(list) = intervals.get(&sp.key) else { continue };
@@ -629,8 +675,8 @@ pub fn render_args(spec: &RenderSpec, out_short: u32, fps: u32, kbps: Option<f64
                     continue;
                 }
                 let en = list.iter().map(|(a, b)| format!("between(t\\,{}\\,{})", n(*a), n(*b))).collect::<Vec<_>>().join("+");
-                let k = input(&mut args, vec!["-loop".into(), "1".into(), "-framerate".into(), fps.to_string(), "-t".into(), n(total)], &sp.path);
-                g.push_str(&format!("[{k}:v]format=rgba[ks{}];[{cur_v}][ks{}]overlay=x={}:y={}:eof_action=pass:enable='{en}'[K{}];", sp.key, sp.key, n(keys.x.round()), n(keys.y.round()), sp.key));
+                let k = input(&mut args, vec!["-framerate".into(), fps.to_string()], &sp.path);
+                g.push_str(&format!("[{k}:v]format=rgba[ks{}];[{cur_v}][ks{}]overlay=x={}:y={}:enable='{en}'[K{}];", sp.key, sp.key, n(keys.x.round()), n(keys.y.round()), sp.key));
                 cur_v = format!("K{}", sp.key);
             }
         }
@@ -823,6 +869,68 @@ mod tests {
         assert!(f.contains("val*1.2000"));
         // Saturation 0 : niveaux de gris (chaque ligne de la matrice = 0.213, 0.715, 0.072)
         assert!(f.contains("rr=0.2130:rg=0.7150:rb=0.0720"), "{f}");
+    }
+
+    #[test]
+    fn images_decodees_une_fois() {
+        // Audit de performances du 2026-12-20 : plus aucune image en « -loop 1 » (relue et redécodée à chaque image
+        // du montage). Image fixe : image unique répétée par l'overlay ; image animée : répétée par le filtre loop.
+        let dir = std::env::temp_dir().join(format!("rewind-test-calques-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("calque.png");
+        std::fs::write(&png, b"png").unwrap();
+        let p = png.to_string_lossy().replace('\\', "/");
+        let kf = |x0: f64, x1: f64, s1: f64, r0: f64, r1: f64| {
+            serde_json::json!([{ "t": 0.5, "x": x0, "y": 360, "s": 1, "r": r0 }, { "t": 2.5, "x": x1, "y": 360, "s": s1, "r": r1 }])
+        };
+        let layer = |extra: serde_json::Value| {
+            let mut l = serde_json::json!({ "kind": "image", "path": p, "at": 0.5, "dur": 2.0, "w": 201, "h": 80, "opacity": 1 });
+            l.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            l
+        };
+        let spec: RenderSpec = serde_json::from_value(serde_json::json!({
+            "w": 1280, "h": 720, "fps": 60, "total": 3.0,
+            "layers": [
+                layer(serde_json::json!({ "kf": kf(300.0, 900.0, 1.0, 0.0, 0.0) })),               // 0 : fixe qui bouge
+                layer(serde_json::json!({ "kf": kf(640.0, 640.0, 1.0, 0.0, 0.0), "fade_in": 0.3 })), // 1 : fondu
+                layer(serde_json::json!({ "kf": kf(640.0, 640.0, 1.0, 15.0, 15.0), "opacity": 0.5 })), // 2 : angle fixe
+                layer(serde_json::json!({ "kf": kf(640.0, 640.0, 0.5, 0.0, 90.0) })),             // 3 : taille + angle animés
+                layer(serde_json::json!({ "op_kf": [[0.5, 0.0], [1.5, 1.0]] })),                  // 4 : opacité animée
+                layer(serde_json::json!({ "fade_out": 0.3, "windows": [[0.5, 0.6]] })),           // 5 : lettre (fenêtre courte)
+                layer(serde_json::json!({ "kind": "gif" })),                                        // 6 : GIF (inchangé)
+            ],
+        }))
+        .unwrap();
+        let graph = dir.join("graphe.txt");
+        let args = render_args(&spec, 720, 60, None, &graph, "libx264", false).unwrap();
+        let g = std::fs::read_to_string(&graph).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Entrées : une seule image lue pour chaque image ; le GIF garde ses options
+        assert!(!args.iter().any(|a| a == "-loop"), "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "-framerate").count(), 6, "{args:?}");
+        assert!(args.iter().any(|a| a == "-ignore_loop"), "{args:?}");
+        let part = |i: usize| g.split(';').filter(|s| s.contains(&format!("[o{i}]"))).collect::<Vec<_>>().join(";");
+        // Fixes : ni loop ni setpts, overlay en eof_action=repeat (défaut) ; la position animée reste dans l'overlay
+        for i in [0, 2] {
+            let s = part(i);
+            assert!(!s.contains("loop=") && !s.contains("setpts") && !s.contains("eof_action"), "{i} : {s}");
+        }
+        assert!(part(0).contains("overlay=x='(if(lt(t\\,0.5)\\,300"), "{}", part(0));
+        // Angle constant : perspective calculée une fois, sans variable de temps
+        assert!(part(2).contains("perspective=") && !part(2).contains("in/60"), "{}", part(2));
+        // Animées : image réduite une fois, répétée, mêmes horodatages qu'avant ; entrée finie (eof_action=pass)
+        for i in [1, 3, 4, 5] {
+            let s = part(i);
+            assert!(s.contains("format=rgba,scale=200:80:flags=lanczos,loop=loop="), "{i} : {s}");
+            assert!(s.contains(",setpts=(N)/1.00000+0.5/TB,fps=60"), "{i} : {s}");
+            assert!(s.contains(":eof_action=pass:"), "{i} : {s}");
+        }
+        // Autant d'images qu'avant (2 s + 0,2 s à 60 i/s), ou jusqu'à la fin de la dernière fenêtre + 0,2 s
+        assert!(part(1).contains("loop=loop=131:"), "{}", part(1));
+        assert!(part(5).contains("loop=loop=17:"), "{}", part(5));
+        assert!(part(3).contains("in/60"), "{}", part(3));
+        // GIF : chaîne d'avant
+        assert!(part(6).contains("setpts=(PTS-STARTPTS)/1.00000+0.5/TB,fps=60,format=rgba,scale=200:80"), "{}", part(6));
     }
 
     #[test]

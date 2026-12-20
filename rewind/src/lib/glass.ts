@@ -9,7 +9,8 @@
 // qui traverse un verre courbe. Le liseré de lumière est fait en CSS (classe `.glass`).
 //
 // Le filtre n'est branché qu'une fois créé dans la page (sinon Chromium affiche l'élément
-// transparent un instant). La carte n'est recalculée que si la taille change.
+// transparent un instant). La carte n'est recalculée que si la taille change, et elle est partagée entre
+// éléments de même forme (cachedLensMap).
 
 type Opts = {
   /** Largeur de la bande qui réfracte, en px */
@@ -96,6 +97,26 @@ function lensMap(w: number, h: number, r: number, bezel: number): string {
   return c.toDataURL("image/png");
 }
 
+// Cartes déjà calculées, partagées par tous les éléments de même forme (audit de performances du 2026-12-20) :
+// chaque notification « Clip enregistré » refaisait la boucle sur tous ses pixels et un encodage PNG. La carte
+// ne dépend que de la taille, du rayon et de la bande (la force et la dispersion sont dans le filtre) : mêmes
+// valeurs = même image, le rendu ne change pas. Les plus récentes seulement (une fenêtre qu'on redimensionne
+// fait passer la barre d'outils par des dizaines de tailles).
+const MAPS_MAX = 40;
+const maps = new Map<string, string>();
+function cachedLensMap(w: number, h: number, r: number, bezel: number): string {
+  const key = `${w}x${h}r${r}b${bezel}`;
+  let map = maps.get(key);
+  if (map === undefined) map = lensMap(w, h, r, bezel);
+  else maps.delete(key); // remise en dernière position : la plus récemment servie
+  maps.set(key, map);
+  if (maps.size > MAPS_MAX) {
+    const oldest = maps.keys().next().value;
+    if (oldest !== undefined) maps.delete(oldest);
+  }
+  return map;
+}
+
 function buildFilter(id: string, w: number, h: number, map: string, strength: number, chroma: number): SVGFilterElement {
   const f = document.createElementNS(NS, "filter");
   f.setAttribute("id", id);
@@ -136,7 +157,7 @@ export function liquid(node: HTMLElement, opts: Opts = {}) {
     const key = `${w}x${h}r${radius}|${o.bezel}|${o.strength}|${o.chroma}`;
     if (key !== last) {
       last = key;
-      const map = lensMap(w, h, radius, Math.min(o.bezel, w / 2, h / 2));
+      const map = cachedLensMap(w, h, radius, Math.min(o.bezel, w / 2, h / 2));
       const next = buildFilter(id, w, h, map, o.strength, o.chroma);
       const defs = svgHost().firstElementChild!;
       if (filter) filter.replaceWith(next);

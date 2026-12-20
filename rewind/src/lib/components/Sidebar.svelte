@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Clapperboard, Crosshair, Settings2, Users, Camera, Mic, MicOff, Pause, Play, Film, Scissors, Timer, Ellipsis, History, Send, Download, X, ShieldExclamationPoint } from "@lucide/svelte";
+  import { untrack } from "svelte";
   import { app } from "$lib/state.svelte";
   import { activity } from "$lib/activity.svelte";
   import { friends } from "$lib/friends.svelte";
@@ -61,10 +62,24 @@
     const h = Math.floor(v / 3600), m = Math.floor((v % 3600) / 60), s2 = v % 60;
     return h ? `${h}:${String(m).padStart(2, "0")}:${String(s2).padStart(2, "0")}` : `${m}:${String(s2).padStart(2, "0")}`;
   }
+  // Horloge du clip sur mesure / de la session en cours. Avant, elle avançait parce que l'état du moteur était
+  // remplacé à chaque lecture (ses niveaux sonores changeaient toujours) ; il ne l'est plus quand rien ne
+  // change (audit de performances du 2026-12-20), d'où cette horloge à part, au même rythme qu'avant :
+  // 0,4 s au premier plan, 1 s sinon. Arrêtée fenêtre réduite, remise à l'heure dès son retour.
+  const holding = $derived(!!(st?.custom_since || st?.session_since));
+  let nowSec = $state(Date.now() / 1000);
+  $effect(() => {
+    if (!holding || !activity.visible) return;
+    const tick = () => {
+      nowSec = Date.now() / 1000;
+    };
+    tick();
+    const id = setInterval(tick, activity.focused ? 400 : 1000);
+    return () => clearInterval(id);
+  });
   /** Temps écoulé depuis le début d'un clip sur mesure / d'une session. */
   function elapsed(since: number) {
-    void st; // recalculé à chaque mise à jour de l'état (toutes les 0,4 s)
-    return clock(Date.now() / 1000 - since);
+    return clock(nowSec - since);
   }
 
   // État de l'enregistrement en une ligne : la seule couleur est le point rouge quand ça enregistre.
@@ -89,22 +104,64 @@
     return { res: `${Math.min(st.width, st.height)}p`, fps: `${st.fps} FPS`, enc: enc.chip, full: `${st.width}×${st.height} · ${st.fps} ${t("i/s")} · ${enc.chip} ${enc.codec}${limited}` };
   });
 
-  // Jeu lancé en administrateur : ses touches sont invisibles pour Rewind tant que l'assistant n'est pas autorisé
+  // Jeu lancé en administrateur : ses touches sont invisibles pour Rewind tant que l'assistant n'est pas autorisé.
+  // Relu toutes les 5 s tant que la fenêtre est visible (un 2e écran pendant la partie compris), plus jamais
+  // réduite ou cachée, et aussitôt au retour du focus (l'effet repart quand `visible` ou `active` change).
+  // La lecture ne coûte plus rien : avant l'audit de performances du 2026-12-20, chacune lançait schtasks.exe
+  // (état de la tâche administrateur, gardé en mémoire maintenant côté Rust).
   $effect(() => {
-    if (!activity.visible) return; // fenêtre réduite : rien à afficher, relu dès le retour
-    const read = () => api.adminInputStatus().then((a) => (app.adminInput = a)).catch(() => {});
+    void activity.active;
+    if (!activity.visible) return;
+    const read = () =>
+      api
+        .adminInputStatus()
+        .then((a) => {
+          app.adminInput = a;
+        })
+        .catch(() => {});
     read();
     const id = setInterval(read, 5000);
     return () => clearInterval(id);
   });
-  // Medal détecté avec des clips pas encore importés (une fois l'accueil passé) : petite carte discrète
+  // Medal détecté avec des clips pas encore importés (une fois l'accueil passé) : petite carte discrète.
+  // La détection lit les bases de Medal sur tous les disques : elle était relancée à chaque clip et à chaque
+  // réglage modifié (curseur des Réglages…), sans attendre la précédente (audit de performances du 2026-12-20).
+  // Maintenant : une fois quand la carte peut apparaître, puis après chaque import Medal (événement
+  // « rewind-medal-imported », envoyé par Réglages et par l'accueil), jamais deux à la fois.
   let medalLeft = $state(0);
+  const medalWatch = $derived(!!s?.welcome_done && !s?.medal_prompt_dismissed);
+  let medalBusy = false;
+  let medalAgain = false;
+  async function medalCheck() {
+    if (medalBusy) {
+      medalAgain = true; // un import a fini pendant la détection : elle a pu lire l'état d'avant, on relit après
+      return;
+    }
+    medalBusy = true;
+    do {
+      medalAgain = false;
+      try {
+        const m = await api.medalDetect();
+        medalLeft = m.found ? m.clips - m.imported : 0;
+      } catch {}
+    } while (medalAgain);
+    medalBusy = false;
+  }
   $effect(() => {
-    void app.clips.length; // relu après un import (la bibliothèque change)
-    if (!s?.welcome_done || s.medal_prompt_dismissed) return;
-    api.medalDetect().then((m) => (medalLeft = m.found ? m.clips - m.imported : 0)).catch(() => {});
+    if (medalWatch) untrack(medalCheck);
+  });
+  $effect(() => {
+    const imported = () => {
+      if (medalWatch) medalCheck();
+    };
+    window.addEventListener("rewind-medal-imported", imported);
+    return () => window.removeEventListener("rewind-medal-imported", imported);
   });
   const adminBlocked = $derived(!!app.adminInput?.game_admin && !app.adminInput.helper);
+  // Niveaux sonores du menu « … » : ils ne comptent dans l'état du moteur que menu ouvert (state.svelte.ts)
+  $effect(() => {
+    if (menu) return app.showLevels();
+  });
 
   function onKey(e: KeyboardEvent) {
     if (menu && e.key === "Escape") menu = false;

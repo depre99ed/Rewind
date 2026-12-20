@@ -130,6 +130,7 @@
         app.toast("err", t("Import Medal impossible"), String(e));
       }
       importing = false;
+      window.dispatchEvent(new Event("rewind-medal-imported")); // la carte Medal de la barre de gauche se relit (Sidebar.svelte)
     }
   }
   async function skip() {

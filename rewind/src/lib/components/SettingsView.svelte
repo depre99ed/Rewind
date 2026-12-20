@@ -172,6 +172,7 @@
       app.toast("err", t("Import Medal impossible"), String(e));
     }
     medal = await api.medalDetect().catch(() => medal);
+    window.dispatchEvent(new Event("rewind-medal-imported")); // la carte Medal de la barre de gauche se relit (Sidebar.svelte)
     medalBusy = false;
   }
   // Dossier choisi à la main (Medal rangé ailleurs, ancien disque, sauvegarde…) : retenu ensuite

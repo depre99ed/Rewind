@@ -17,7 +17,6 @@ pub struct Tools {
 }
 
 static TOOLS: OnceLock<Option<Tools>> = OnceLock::new();
-static ENCODERS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Cherche ffmpeg.exe : à côté de Rewind, dans `bin/`, dans REWIND_FFMPEG_DIR, puis dans le PATH.
 pub fn tools() -> Result<Tools> {
@@ -65,48 +64,102 @@ pub fn checked(output: Output, what: &str) -> Result<Output> {
     bail!("{what} : {}", tail.into_iter().rev().collect::<Vec<_>>().join(" | "));
 }
 
-/// Encodeurs matériels qui fonctionnent vraiment sur ce PC (testés une fois).
+/// Encodeurs matériels essayés, dans l'ordre de la liste des Réglages.
+const CANDIDATES: [&str; 8] = ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv"];
+
+/// Résultat de l'essai de chaque encodeur de `CANDIDATES` : un seul essai par lancement de Rewind, comme avant.
+static TESTED: [OnceLock<bool>; CANDIDATES.len()] = [const { OnceLock::new() }; CANDIDATES.len()];
+
+/// L'encodeur `CANDIDATES[i]` marche-t-il vraiment sur ce PC ? (3 images noires encodées, une fois)
+fn works(i: usize) -> bool {
+    let (Some(cell), Some(&enc)) = (TESTED.get(i), CANDIDATES.get(i)) else { return false };
+    *cell.get_or_init(|| {
+        let Ok(tools) = tools() else { return false };
+        let t = std::time::Instant::now();
+        let ok = util::command(&tools.ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30", "-frames:v",
+                "3", "-c:v", enc, "-f", "null", "-",
+            ])
+            .stdin(Stdio::null())
+            // 30 s au plus : un pilote bloqué ne doit pas figer le moteur (l'essai peut tourner sous son verrou)
+            .output_timeout(std::time::Duration::from_secs(30))
+            .is_ok_and(|o| o.status.success());
+        log::info!("essai de l'encodeur {enc} : {} ({} ms)", if ok { "il marche" } else { "indisponible" }, t.elapsed().as_millis());
+        ok
+    })
+}
+
+/// Liste des encodeurs qui marchent (+ « libx264 » à la fin), en essayant ceux qui ne l'ont pas encore été.
+/// `parallel` : tous les essais à la fois (seulement quand aucune capture ne tourne, voir `working_encoders`).
+fn encoder_list(parallel: bool) -> Vec<String> {
+    if parallel {
+        std::thread::scope(|scope| {
+            for i in 0..CANDIDATES.len() {
+                scope.spawn(move || works(i));
+            }
+        });
+    }
+    let mut found: Vec<String> = (0..CANDIDATES.len()).filter(|&i| works(i)).map(|i| CANDIDATES[i].to_string()).collect();
+    found.push("libx264".into());
+    found
+}
+
+/// Encodeurs matériels qui fonctionnent vraiment sur ce PC (testés une fois), puis « libx264 ».
+/// Sert aux Réglages et au rapport, souvent pendant que la capture tourne : les essais se font l'un après l'autre
+/// (audit de performances du 2026-12-20). Une carte NVIDIA n'ouvre que quelques sessions d'encodage à la fois
+/// (3 sur les anciens pilotes) : huit essais simultanés à côté de la capture auraient pu échouer à tort.
 pub fn working_encoders() -> Vec<String> {
-    ENCODERS
-        .get_or_init(|| {
-            let Ok(tools) = tools() else { return vec!["libx264".into()] };
-            let candidates = [
-                "h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv",
-                "hevc_qsv",
-            ];
-            let mut found: Vec<String> = std::thread::scope(|scope| {
-                let handles: Vec<_> = candidates
-                    .iter()
-                    .map(|enc| {
-                        let ffmpeg = tools.ffmpeg.clone();
-                        scope.spawn(move || {
-                            let ok = util::command(&ffmpeg)
-                                .args([
-                                    "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                                    "color=c=black:s=640x360:r=30", "-frames:v", "3", "-c:v", enc,
-                                    "-f", "null", "-",
-                                ])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false);
-                            ok.then(|| enc.to_string())
-                        })
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-            });
-            found.push("libx264".into());
-            found
-        })
-        .clone()
+    encoder_list(false)
+}
+
+/// Encodeur H.264 de la marque de carte graphique préférée (NVIDIA, puis AMD, puis Intel : l'ordre de
+/// `pick_encoder`), d'après les fabricants présents (`util::gpu_vendors`). Index dans `CANDIDATES`.
+fn vendor_choice(vendors: &[u32]) -> Option<usize> {
+    let wanted = if vendors.contains(&0x10DE) {
+        "h264_nvenc"
+    } else if vendors.iter().any(|v| *v == 0x1002 || *v == 0x1022) {
+        "h264_amf"
+    } else if vendors.contains(&0x8086) {
+        "h264_qsv"
+    } else {
+        return None;
+    };
+    CANDIDATES.iter().position(|e| *e == wanted)
+}
+
+/// Liste complète des encodeurs (Réglages, rapport) préparée sur un fil à part, quelques secondes après le
+/// démarrage de la capture : elle ne retarde plus l'enregistrement et les Réglages s'ouvrent sans attendre.
+fn complete_list_later() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("essai des encodeurs".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let _ = working_encoders();
+        });
+    });
 }
 
 /// Encodeur choisi : réglage de l'utilisateur s'il marche, sinon le meilleur H.264 disponible.
+///
+/// Audit de performances du 2026-12-20 : avant, le premier appel essayait les 8 encodeurs à la fois (8 FFmpeg
+/// de 109 Mo lancés ensemble, sous le verrou du moteur au démarrage de la capture : 0,5 à 1,5 s de retard, et sur
+/// une carte NVIDIA les 5 essais AMD / Intel ne servaient à rien). Maintenant on essaie d'abord le seul encodeur
+/// qui serait retenu : celui du réglage, sinon celui de la marque de la carte. S'il échoue (pilote abîmé, carte
+/// d'un portable hybride qui n'encode pas…), tout est essayé comme avant et le choix est le même qu'avant.
 pub fn pick_encoder(wanted: &str) -> String {
-    let list = working_encoders();
+    complete_list_later();
+    if wanted == "libx264" {
+        return wanted.to_string();
+    }
+    let first = if wanted == "auto" { vendor_choice(&util::gpu_vendors()) } else { CANDIDATES.iter().position(|e| *e == wanted) };
+    if let Some(i) = first
+        && works(i)
+    {
+        return CANDIDATES[i].to_string();
+    }
+    // Aucune capture ne tourne au démarrage de celle-ci : les essais restants peuvent se faire en même temps
+    let list = encoder_list(true);
     if wanted != "auto" && list.iter().any(|e| e == wanted) {
         return wanted.to_string();
     }
@@ -262,9 +315,19 @@ fn streams_uncached(path: &Path) -> Vec<StreamInfo> {
 
 /// Miniature JPEG prise à `at` secondes.
 pub fn thumbnail(video: &Path, at: f64, out: &Path) -> Result<()> {
+    thumbnail_seek(video, &format!("{at:.2}"), out)
+}
+
+/// Comme `thumbnail`, à la milliseconde près : miniature prise dans un segment du tampon pendant l'assemblage du
+/// clip (recorder::export, audit de performances du 2026-12-20). Mêmes réglages, donc même image JPEG.
+pub fn thumbnail_ms(video: &Path, at_ms: i64, out: &Path) -> Result<()> {
+    thumbnail_seek(video, &format!("{:.3}", at_ms.max(0) as f64 / 1000.0), out)
+}
+
+fn thumbnail_seek(video: &Path, seek: &str, out: &Path) -> Result<()> {
     let tools = tools()?;
     let output = util::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{at:.2}"), "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", seek, "-i"])
         .arg(video)
         .args(["-frames:v", "1", "-vf", "scale=480:-2,format=yuvj420p", "-q:v", "4"])
         .arg(out)
@@ -272,4 +335,22 @@ pub fn thumbnail(video: &Path, at: f64, out: &Path) -> Result<()> {
         .output_timeout(std::time::Duration::from_secs(60))?;
     checked(output, "Miniature")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// L'encodeur essayé d'abord suit l'ordre de préférence : NVIDIA, puis AMD, puis Intel (portable hybride compris).
+    #[test]
+    fn encodeur_de_la_marque_de_la_carte() {
+        let name = |v: &[u32]| vendor_choice(v).map(|i| CANDIDATES[i]);
+        assert_eq!(name(&[0x10DE]), Some("h264_nvenc"));
+        assert_eq!(name(&[0x8086, 0x10DE]), Some("h264_nvenc"), "portable Intel + NVIDIA");
+        assert_eq!(name(&[0x8086, 0x1002]), Some("h264_amf"));
+        assert_eq!(name(&[0x1022]), Some("h264_amf"));
+        assert_eq!(name(&[0x8086]), Some("h264_qsv"));
+        assert_eq!(name(&[0x1414]), None, "carte inconnue : tout est essayé, comme avant");
+        assert_eq!(name(&[]), None);
+    }
 }

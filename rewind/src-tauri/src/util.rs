@@ -402,11 +402,39 @@ pub fn processes() -> Vec<ProcessInfo> {
     list
 }
 
+/// Dernière photo des processus et son heure (voir `processes_cached`).
+static PROCESS_CACHE: parking_lot::Mutex<Option<(std::time::Instant, std::sync::Arc<Vec<ProcessInfo>>)>> =
+    parking_lot::Mutex::new(None);
+
+/// Liste des processus vieille d'une seconde au plus. Audit de performances du 2026-12-20 : chaque fil audio
+/// faisait sa propre photo de tous les processus (CreateToolhelp32Snapshot) toutes les 2 s, soit ~3 photos
+/// toutes les 2 s pendant une partie. Les fils audio regardent maintenant au même moment (audio.rs) et partagent
+/// la même photo. Pour une liste prise à l'instant même : `processes()`.
+pub fn processes_cached() -> std::sync::Arc<Vec<ProcessInfo>> {
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(1);
+    // Verrou gardé pendant la photo : un fil qui arrive en même temps attend celle-ci au lieu d'en refaire une
+    let mut cache = PROCESS_CACHE.lock();
+    if let Some((at, list)) = cache.as_ref()
+        && at.elapsed() < FRESH
+    {
+        return std::sync::Arc::clone(list);
+    }
+    let list = std::sync::Arc::new(processes());
+    // Photo ratée (liste vide) : pas gardée, l'appel suivant réessaie
+    *cache = (!list.is_empty()).then(|| (std::time::Instant::now(), std::sync::Arc::clone(&list)));
+    list
+}
+
 /// PID « racine » d'une application (ex. le Discord.exe principal, dont les autres sont les enfants).
+/// D'après la liste des processus vieille d'une seconde au plus (`processes_cached`).
 pub fn root_process(exe: &str) -> Option<u32> {
+    root_in(&processes_cached(), exe)
+}
+
+/// Comme `root_process`, sur une liste déjà lue.
+fn root_in(all: &[ProcessInfo], exe: &str) -> Option<u32> {
     let exe = exe.to_ascii_lowercase();
     let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
-    let all = processes();
     let matching: Vec<&ProcessInfo> =
         all.iter().filter(|p| p.exe.to_ascii_lowercase() == exe).collect();
     let pids: Vec<u32> = matching.iter().map(|p| p.pid).collect();
@@ -417,8 +445,10 @@ pub fn root_process(exe: &str) -> Option<u32> {
         .map(|p| p.pid)
 }
 
+/// L'application tourne-t-elle, à l'instant même ? (Démarrage de la capture d'une fenêtre : avec une liste en
+/// retard d'une seconde, FFmpeg serait lancé sur une fenêtre déjà fermée et la panne comptée contre l'encodeur.)
 pub fn process_running(exe: &str) -> bool {
-    root_process(exe).is_some()
+    root_in(&processes(), exe).is_some()
 }
 
 /// Processus lancé « en tant qu'administrateur » ? (None : impossible à savoir). 0 = Rewind lui-même.
@@ -601,6 +631,28 @@ pub fn windows_build() -> u32 {
             .and_then(|b| b.trim().parse().ok())
             .unwrap_or(0)
     })
+}
+
+/// Fabricants des cartes graphiques présentes (identifiants PCI : 0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel), sans
+/// les cartes logicielles (« Microsoft Basic Render Driver »). Sert à essayer d'abord l'encodeur de la bonne marque.
+/// Liste vide si DXGI ne répond pas.
+pub fn gpu_vendors() -> Vec<u32> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    let mut vendors = Vec::new();
+    // SAFETY : appels COM sans pointeur brut ; chaque objet est libéré à la fin de sa portée.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return vendors };
+        for a in 0..16u32 {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            if let Ok(desc) = adapter.GetDesc1()
+                && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                && !vendors.contains(&desc.VendorId)
+            {
+                vendors.push(desc.VendorId);
+            }
+        }
+    }
+    vendors
 }
 
 /// (adapteur, sortie) DXGI d'un écran : les numéros qu'attend `ddagrab`. `None` si l'écran n'est pas trouvé.
@@ -854,5 +906,24 @@ mod tests {
         }
         assert!(reg_values(r"HKLM\SOFTWARE\Cle\Qui\N'Existe\Pas").is_empty());
         assert!(reg_values(r"HKXX\SOFTWARE").is_empty());
+    }
+
+    /// Deux lectures rapprochées partagent la même photo des processus (audit de performances du 2026-12-20).
+    #[test]
+    fn photo_des_processus_partagee() {
+        let a = processes_cached();
+        let b = processes_cached();
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "même photo dans la seconde");
+        assert!(a.iter().any(|p| p.pid == std::process::id()), "la photo contient le test lui-même");
+    }
+
+    /// Racine d'une application : le processus dont le parent n'est pas de la même application.
+    #[test]
+    fn racine_d_une_application() {
+        let p = |pid, parent, exe: &str| ProcessInfo { pid, parent, exe: exe.into() };
+        let procs = vec![p(4, 1, "explorer.exe"), p(41, 40, "Discord.exe"), p(40, 4, "Discord.exe"), p(42, 40, "Discord.exe")];
+        assert_eq!(root_in(&procs, "discord"), Some(40));
+        assert_eq!(root_in(&procs, "DISCORD.EXE"), Some(40));
+        assert_eq!(root_in(&procs, "spotify.exe"), None);
     }
 }

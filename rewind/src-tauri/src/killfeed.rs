@@ -72,13 +72,47 @@ fn pale(p: &[u8]) -> bool {
     r >= 90 && r - g.max(b) >= 45 && b >= g - 12
 }
 
+/// Tableaux de travail de `boxes_with`, gardés d'une image à l'autre par `scan` (comme l'historique des images) :
+/// les deux masques ont une case par pixel analysé (~518 000 chacun en 1080p) et étaient alloués puis libérés à
+/// CHAQUE image (audit de performances du 2026-12-20). Mêmes boucles qu'avant (`extend` au lieu de `collect`),
+/// sans allocation : mêmes résultats. (Un passage unique avec `push` a été essayé : plus lent de ~8 % en release.)
+#[derive(Default)]
+pub struct Masks {
+    /// Pixel rouge vif (règle stricte)
+    strict: Vec<bool>,
+    /// Pixel rouge (strict ou pâle)
+    mask: Vec<bool>,
+    /// Nombre de pixels de `mask` de chaque ligne
+    rows: Vec<usize>,
+    /// Nombre de pixels de `strict` de chaque ligne
+    strict_rows: Vec<usize>,
+}
+
 /// Cadres de kill feed (contour rouge fin) dans une image RGB24 `w`×`h` ; `s` = hauteur de la vidéo / 1080.
+/// Tests seulement : l'analyse d'un clip passe par `boxes_with` (tableaux réutilisés).
+#[cfg(test)]
 pub fn boxes(frame: &[u8], w: usize, h: usize, s: f64) -> Vec<FeedBox> {
-    let strict: Vec<bool> = frame.chunks_exact(3).map(red).collect();
-    let mask: Vec<bool> = frame.chunks_exact(3).zip(&strict).map(|(p, &s)| s || pale(p)).collect();
+    boxes_with(frame, w, h, s, &mut Masks::default())
+}
+
+/// Comme `boxes`, avec des tableaux de travail réutilisés (`m`) : aucune grosse allocation par image.
+pub fn boxes_with(frame: &[u8], w: usize, h: usize, s: f64, m: &mut Masks) -> Vec<FeedBox> {
+    // Image vide ou incomplète : rien à chercher (et pas de plantage sur une taille nulle)
+    if w == 0 || h == 0 || frame.len() < w * h * 3 {
+        return Vec::new();
+    }
+    // `clear` + `extend` : la mémoire déjà réservée sert à nouveau (mêmes valeurs que les `collect` d'avant)
+    m.strict.clear();
+    m.strict.extend(frame.chunks_exact(3).map(red));
+    m.mask.clear();
+    m.mask.extend(frame.chunks_exact(3).zip(&m.strict).map(|(p, &s)| s || pale(p)));
+    let (strict, mask) = (&m.strict, &m.mask);
     let at = |x: usize, y: usize| mask[y * w + x];
-    let rows: Vec<usize> = (0..h).map(|y| mask[y * w..(y + 1) * w].iter().filter(|&&m| m).count()).collect();
-    let strict_rows: Vec<usize> = (0..h).map(|y| strict[y * w..(y + 1) * w].iter().filter(|&&m| m).count()).collect();
+    m.rows.clear();
+    m.rows.extend((0..h).map(|y| mask[y * w..(y + 1) * w].iter().filter(|&&m| m).count()));
+    m.strict_rows.clear();
+    m.strict_rows.extend((0..h).map(|y| strict[y * w..(y + 1) * w].iter().filter(|&&m| m).count()));
+    let (rows, strict_rows) = (&m.rows, &m.strict_rows);
     let lmin = (120.0 * s) as usize;
     let thick = (5.0 * s).max(5.0) as usize;
     // Traits : suites de lignes « longues », gardées si fines ; étendue horizontale du plus long segment
@@ -305,7 +339,8 @@ pub fn scan(path: &Path) -> Result<Vec<f64>> {
         return Ok(v);
     }
     let info = media::info(path)?;
-    if info.width == 0 || info.height == 0 {
+    // Moins de 2 pixels : la moitié analysée serait vide (une lecture de 0 octet « réussit » toujours : boucle sans fin)
+    if info.width < 2 || info.height < 2 {
         bail!("Pas d'image dans ce fichier");
     }
     let (cw, ch) = ((info.width / 2) as usize, (info.height / 2) as usize);
@@ -323,6 +358,8 @@ pub fn scan(path: &Path) -> Result<Vec<f64>> {
     let mut out = child.stdout.take().ok_or_else(|| anyhow::anyhow!("FFmpeg sans sortie"))?;
     let s = info.height as f64 / 1080.0;
     let mut buf = vec![0u8; cw * ch * 3];
+    // Tableaux de travail de la détection, réservés à la première image puis réutilisés
+    let mut masks = Masks::default();
     let mut tracker = Tracker::default();
     let mut i = 0u64;
     // images du dernier quart de seconde (preuve d'apparition)
@@ -335,7 +372,7 @@ pub fn scan(path: &Path) -> Result<Vec<f64>> {
     });
     while out.read_exact(&mut buf).is_ok() {
         let t = i as f64 / fps;
-        let mut found = boxes(&buf, cw, ch, s);
+        let mut found = boxes_with(&buf, cw, ch, s, &mut masks);
         if history.len() >= back {
             let before = &history[0];
             for b in found.iter_mut() {
@@ -420,6 +457,48 @@ mod tests {
         assert_eq!(boxes(&frame(w, h, Some((140, 500, 940)), None), w, h, 1.0).len(), 1, "cadre de kill");
         assert!(boxes(&frame(w, h, None, Some((200, 500))), w, h, 1.0).is_empty(), "fond rouge de la mort : pas un kill");
         assert!(boxes(&frame(w, h, None, None), w, h, 1.0).is_empty());
+    }
+
+    /// Cadre comparable (l'empreinte en bits exacts)
+    fn key(b: &FeedBox) -> (usize, usize, usize, usize, Vec<u32>, bool) {
+        (b.top, b.bottom, b.left, b.right, b.sig.iter().map(|v| v.to_bits()).collect(), b.fresh)
+    }
+
+    #[test]
+    fn tableaux_reutilises_memes_cadres() {
+        // Tableaux gardés d'une image à l'autre (audit de performances du 2026-12-20) : mêmes cadres qu'avec des
+        // tableaux neufs, y compris quand la taille de l'image change (rien ne doit rester de l'image d'avant)
+        let mut noise = vec![0u8; 960 * 540 * 3];
+        let mut seed: u32 = 12345;
+        for v in noise.iter_mut() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *v = (seed >> 16) as u8;
+        }
+        let mut kill_on_noise = noise.clone();
+        let k = frame(960, 540, Some((140, 500, 940)), None);
+        for (i, px) in k.chunks_exact(3).enumerate() {
+            if px != [30, 30, 30] {
+                kill_on_noise[i * 3..i * 3 + 3].copy_from_slice(px);
+            }
+        }
+        let frames: Vec<(Vec<u8>, usize, usize)> = vec![
+            (frame(960, 540, Some((140, 500, 940)), None), 960, 540),
+            (frame(960, 540, None, Some((200, 500))), 960, 540),
+            (frame(640, 360, Some((100, 200, 620)), None), 640, 360),
+            (noise, 960, 540),
+            (kill_on_noise, 960, 540),
+            (frame(960, 540, Some((300, 450, 900)), Some((100, 420))), 960, 540),
+            (frame(640, 360, None, None), 640, 360),
+        ];
+        let mut masks = Masks::default();
+        let mut found_any = 0;
+        for (f, w, h) in &frames {
+            let fresh: Vec<_> = boxes(f, *w, *h, 1.0).iter().map(key).collect();
+            let reused: Vec<_> = boxes_with(f, *w, *h, 1.0, &mut masks).iter().map(key).collect();
+            assert_eq!(fresh, reused, "image {w}x{h}");
+            found_any += fresh.len();
+        }
+        assert!(found_any >= 3, "les images de test contiennent bien des cadres ({found_any})");
     }
 
     #[test]

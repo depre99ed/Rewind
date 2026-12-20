@@ -33,6 +33,24 @@ use windows_sys::Win32::{
 pub const RATE: u32 = 48_000;
 const PACKET: Duration = Duration::from_millis(10);
 const BYTES: usize = RATE as usize / 100 * 2 * 4; // 10 ms stéréo f32
+/// Les fils audio vérifient leur source (appli lancée, jeu, sortie par défaut…) toutes les 2 s.
+const CHECK: Duration = Duration::from_secs(2);
+
+/// Prochain contrôle des sources, sur une grille commune à tous les fils audio (toutes les 2 s depuis le premier
+/// appel) : ils regardent la liste des processus au même moment et partagent la même photo
+/// (`util::processes_cached`). Avant (audit de performances du 2026-12-20), chaque fil avait son propre rythme,
+/// qui dérivait de quelques ms à chaque tour : ~3 photos de tous les processus toutes les 2 s pendant une partie.
+fn next_check(now: Instant) -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    grid_after(*EPOCH.get_or_init(Instant::now), now, CHECK)
+}
+
+/// Premier point de la grille `epoch + k × step` strictement après `now`.
+fn grid_after(epoch: Instant, now: Instant, step: Duration) -> Instant {
+    let step_ms = (step.as_millis() as u64).max(1);
+    let since = now.saturating_duration_since(epoch).as_millis() as u64;
+    epoch + Duration::from_millis((since / step_ms + 1) * step_ms)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Device {
@@ -261,7 +279,7 @@ impl PipeHandle {
         let _ = wasapi::initialize_mta().ok();
         let mut stream: Option<Stream> = None;
         let mut retry = Instant::now();
-        let mut recheck = retry + Duration::from_secs(2);
+        let mut recheck = next_check(retry);
         let mut deadline = Instant::now();
         let mut packet = vec![0u8; BYTES];
         let is_mic = source.kind == "mic";
@@ -283,13 +301,13 @@ impl PipeHandle {
                 }
             }
             if now >= recheck {
-                recheck = now + Duration::from_secs(2);
+                recheck = next_check(now);
                 if stream.as_mut().is_some_and(|c| !c.still_valid(source, split)) {
                     stream = None;
                 }
             }
             if stream.is_none() && now >= retry {
-                retry = now + Duration::from_secs(2);
+                retry = next_check(now);
                 heard = false;
                 stream = Stream::open(source, split).unwrap_or_else(|e| {
                     log::debug!("source {} indisponible : {e:#}", source.label);
@@ -356,7 +374,7 @@ impl Stream {
     fn open(source: &AudioSource, split: &Split) -> Result<Option<Self>> {
         match source.kind.as_str() {
             "game" => {
-                let procs = util::processes();
+                let procs = util::processes_cached();
                 let Some(pid) = util::game_pid(&procs) else { return Ok(None) };
                 let c = Capture::loopback(pid, format!("g{pid}"))?;
                 log::info!("piste Jeu : {}#{pid}", procs.iter().find(|p| p.pid == pid).map_or("?", |p| p.exe.as_str()));
@@ -376,7 +394,7 @@ impl Stream {
         let want = split.others_for(source);
         match self {
             Self::One(c) if source.kind == "game" => {
-                let procs = util::processes();
+                let procs = util::processes_cached();
                 util::game_pid(&procs) == Some(c.pid)
             }
             // Le jeu ou une 2e appli vient d'avoir sa piste : on passe à « tout sauf ces pistes »
@@ -417,7 +435,7 @@ impl Others {
     fn refresh(&mut self, apps: &[&str]) {
         // Liste des sessions illisible (sortie débranchée, erreur passagère) : on garde ce qui est capté
         let Some(sessions) = session_pids(&self.device) else { return };
-        let procs = util::processes();
+        let procs = util::processes_cached();
         let mut excluded: Vec<u32> = (self.game != 0).then_some(self.game).into_iter().collect();
         for a in apps {
             if let Some(pid) = root_of(&procs, a) {
@@ -657,5 +675,19 @@ mod tests {
         assert!(got.contains(&30) && !got.contains(&31), "{got:?}");
         assert!(!got.contains(&41), "Discord a sa piste : {got:?}");
         assert!(got.contains(&50), "{got:?}");
+    }
+
+    /// Contrôles des sources calés sur une grille commune : deux fils décalés visent le même instant.
+    #[test]
+    fn controles_sur_une_grille_commune() {
+        let e = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(grid_after(e, e, CHECK), e + CHECK);
+        assert_eq!(grid_after(e, e + ms(1999), CHECK), e + CHECK);
+        assert_eq!(grid_after(e, e + ms(2000), CHECK), e + ms(4000), "toujours strictement après");
+        assert_eq!(grid_after(e, e + ms(4003), CHECK), grid_after(e, e + ms(5990), CHECK));
+        let _ = next_check(Instant::now()); // grille commune fixée au premier appel
+        let t = Instant::now();
+        assert!(next_check(t) > t && next_check(t) <= t + CHECK);
     }
 }

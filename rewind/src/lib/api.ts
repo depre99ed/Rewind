@@ -262,6 +262,10 @@ export const api = {
   hardware: () => invoke<Hardware>("get_hardware"),
   cs2Info: () => invoke<Cs2Info>("cs2_info"),
   cs2Install: () => invoke<string[]>("cs2_install"),
+  /** Derniers événements de CS2, du plus ancien au plus récent (`at` en ms) : relus à l'ouverture de la fenêtre. */
+  cs2Recent: () => invoke<{ at: number; event: Cs2Event }[]>("cs2_recent"),
+  /** Dernière recherche de mise à jour en arrière-plan (null : pas encore faite) : relue à l'ouverture de la fenêtre. */
+  updateKnown: () => invoke<UpdateInfo | null>("update_known"),
   engineLog: () => invoke<string>("engine_log"),
   /** Rapport de diagnostic complet ; `copy` = dans le presse-papiers, `save` = dans un fichier (affiché dans l'Explorateur). */
   diagnosticReport: (copy: boolean, save: boolean) => invoke<DiagnosticOut>("diagnostic_report", { copy, save }),
@@ -405,31 +409,87 @@ export function formatSize(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1e3))} ${t("Ko")}`;
 }
 
+// ---------------------------------------------------------------------------
+// Dates (audit de performances du 2026-12-20). `toLocaleDateString(…, options)` fabrique un formateur Intl
+// à CHAQUE appel : deux par carte de la bibliothèque, un par clip dans `dayGroup` à chaque recalcul, soit
+// des milliers avec 1 000 clips. Les formateurs sont créés une fois par langue et gardés ; le texte produit
+// est exactement le même (mêmes options, même langue).
+// ---------------------------------------------------------------------------
+const DATE_STYLES = {
+  time: { hour: "2-digit", minute: "2-digit" },
+  weekday: { weekday: "long" },
+  monthYear: { month: "long", year: "numeric" },
+  dayMonth: { day: "numeric", month: "short" },
+  dayMonthYear: { day: "numeric", month: "short", year: "numeric" },
+} satisfies Record<string, Intl.DateTimeFormatOptions>;
+export type DateStyle = keyof typeof DATE_STYLES;
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** Date dans la langue de l'interface, avec un formateur gardé. Même texte que `toLocaleDateString` /
+ *  `toLocaleTimeString` avec les mêmes options, « Invalid Date » compris (là où Intl lèverait une erreur). */
+export function formatDate(d: Date, style: DateStyle): string {
+  const loc = locale(); // lu à chaque appel : l'affichage suit un changement de langue, comme avant
+  if (Number.isNaN(d.getTime())) return "Invalid Date";
+  const key = `${loc}|${style}`;
+  let f = dateFormatters.get(key);
+  if (!f) dateFormatters.set(key, (f = new Intl.DateTimeFormat(loc, DATE_STYLES[style])));
+  return f.format(d);
+}
+
+/** Même jour du calendrier (heure locale) : équivaut à comparer les `toDateString()`, sans fabriquer de texte. */
+function sameDay(a: Date, b: Date): boolean {
+  return a.getDate() === b.getDate() && a.getMonth() === b.getMonth() && a.getFullYear() === b.getFullYear();
+}
+
 export function relativeDate(epoch: number): string {
   const d = new Date(epoch * 1000);
   const now = new Date();
   const diff = (now.getTime() - d.getTime()) / 1000;
   if (diff < 60) return t("à l'instant");
   if (diff < 3600) return t("il y a {n} min", { n: Math.floor(diff / 60) });
-  const time = d.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" });
-  const sameDay = d.toDateString() === now.toDateString();
-  if (sameDay) return t("aujourd'hui, {h}", { h: time });
+  const time = formatDate(d, "time");
+  if (sameDay(d, now)) return t("aujourd'hui, {h}", { h: time });
   const y = new Date(now);
   y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return t("hier, {h}", { h: time });
-  return d.toLocaleDateString(locale(), { day: "numeric", month: "short", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" }) + `, ${time}`;
+  if (sameDay(d, y)) return t("hier, {h}", { h: time });
+  return formatDate(d, d.getFullYear() === now.getFullYear() ? "dayMonth" : "dayMonthYear") + `, ${time}`;
 }
+
+/** Libellé du groupe d'un clip, calculé (sans mémoire). */
+function dayLabel(d: Date, now: Date): string {
+  if (sameDay(d, now)) return t("Aujourd'hui");
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (sameDay(d, y)) return t("Hier");
+  const diffDays = (now.getTime() - d.getTime()) / 86400000;
+  if (diffDays < 7) return formatDate(d, "weekday").replace(/^./, (c) => c.toUpperCase());
+  return formatDate(d, "monthYear").replace(/^./, (c) => c.toUpperCase());
+}
+
+// Libellés déjà calculés, par jour du clip (AAAA-MM-JJ local) : tous les clips d'un même jour ont le même
+// libellé, inutile de le refaire pour chacun. Seule exception, un clip d'il y a 7 jours : jour de la semaine
+// ou mois selon l'heure → la règle des 7 jours fait partie de la clé. Vidé quand la langue ou le jour changent.
+const dayLabels = new Map<string, string>();
+let dayLabelsOf = "";
 
 export function dayGroup(epoch: number): string {
   const d = new Date(epoch * 1000);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return t("Aujourd'hui");
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return t("Hier");
-  const diffDays = (now.getTime() - d.getTime()) / 86400000;
-  if (diffDays < 7) return d.toLocaleDateString(locale(), { weekday: "long" }).replace(/^./, (c) => c.toUpperCase());
-  return d.toLocaleDateString(locale(), { month: "long", year: "numeric" }).replace(/^./, (c) => c.toUpperCase());
+  const loc = locale(); // lu à chaque appel, même quand le libellé est déjà connu : garde le lien avec la langue
+  if (Number.isNaN(d.getTime())) return dayLabel(d, now);
+  const today = `${loc}|${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  if (today !== dayLabelsOf) {
+    dayLabels.clear();
+    dayLabelsOf = today;
+  }
+  const week = (now.getTime() - d.getTime()) / 86400000 < 7 ? "s" : "m";
+  const key = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}|${week}`;
+  let label = dayLabels.get(key);
+  if (label === undefined) {
+    label = dayLabel(d, now);
+    dayLabels.set(key, label);
+  }
+  return label;
 }
 
 /** Badges principaux d'un clip (événements CS2, etc.) */
@@ -508,8 +568,9 @@ export function sessions(clips: Clip[]): { label: string; games: string[]; clips
     const ageDays = (now.getTime() - start.getTime()) / 86400000;
     if (day === t("Aujourd'hui")) s.label = t(moment === "nuit" ? "Cette nuit" : moment === "après-midi" ? "Cet après-midi" : moment === "matin" ? "Ce matin" : "Ce soir");
     else if (ageDays < 7) s.label = `${day} ${t(moment)}`;
-    else s.label = `${start.toLocaleDateString(locale(), { day: "numeric", month: "short" })} · ${t(moment)}`;
-    s.label += ` · ${start.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" })}`;
+    // Formateurs gardés (formatDate) : même texte, sans en fabriquer deux par session à chaque recalcul
+    else s.label = `${formatDate(start, "dayMonth")} · ${t(moment)}`;
+    s.label += ` · ${formatDate(start, "time")}`;
     const counts = new Map<string, number>();
     for (const c of s.clips) counts.set(gameLabel(c.game), (counts.get(gameLabel(c.game)) ?? 0) + 1);
     s.games = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([g]) => g);

@@ -6,8 +6,11 @@
 //!   passait chaque mouvement d'une souris 1000-8000 Hz) : les fichiers de touches ne contenaient qu'un clic ;
 //! - RegisterHotKey avalait la touche (impossible de la saisir dans les Réglages) et F8 seul ne
 //!   déclenchait rien chez l'utilisateur.
+//!
 //! Raw Input reçoit une COPIE de chaque appui, même en arrière-plan : rien n'est bloqué, aucune latence
 //! n'est ajoutée au jeu, et l'inscription ne peut pas être retirée (on la vérifie quand même toutes les 3 s).
+//! La souris n'est inscrite que si elle sert (touches à l'écran, raccourci souris) : sinon chaque mouvement
+//! d'une souris 1000-8000 Hz réveillait le fil des entrées pour rien (audit de performances du 2026-12-20).
 //!
 //! Vie privée : pour l'overlay, seules les touches de jeu d'une liste fixe sont notées (ZQSD/WASD,
 //! espace, Maj, Ctrl, quelques lettres d'action, 1-5, boutons de la souris), seulement quand un jeu est
@@ -19,7 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -27,14 +30,15 @@ use windows_sys::Win32::{
     UI::{
         Input::{
             GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-            RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+            RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
             KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, MapVirtualKeyExW, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX},
         },
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostThreadMessageW,
-            RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG, RI_KEY_BREAK, RI_KEY_E0, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
-            RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-            RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WM_INPUT, WM_QUIT, WM_TIMER, WNDCLASSW,
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostMessageW,
+            PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG, RI_KEY_BREAK, RI_KEY_E0, RI_MOUSE_BUTTON_4_DOWN,
+            RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+            RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, WM_APP, WM_INPUT,
+            WM_QUIT, WM_TIMER, WNDCLASSW,
         },
     },
 };
@@ -75,9 +79,14 @@ static GAME_LAYOUT: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY: AtomicBool = AtomicBool::new(false);
 const MAX_EVENTS: usize = 60_000;
 
-/// Le fil de surveillance indique le jeu au premier plan (0 = aucun).
+/// Le fil de surveillance indique le jeu au premier plan (0 = aucun), toutes les 500 ms.
 pub fn set_game(pid: u32) {
-    GAME_PID.store(pid, Ordering::Relaxed);
+    // Autre jeu, ou plus de jeu devant : Raw Input doit refaire ses preuves avant que le secours cesse
+    // de relire les touches de l'overlay (voir poll_loop ; protège aussi d'un PID réutilisé par Windows)
+    if GAME_PID.swap(pid, Ordering::Relaxed) != pid {
+        RAW_KEYS_PID.store(0, Ordering::Relaxed);
+        RAW_MOUSE_PID.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Active ou coupe la prise des touches pour l'overlay (les raccourcis, eux, marchent toujours).
@@ -89,30 +98,34 @@ pub fn set_overlay(on: bool) {
     }
     if on != was {
         log::info!("touches à l'écran : {}", if on { "enregistrement actif" } else { "arrêt" });
+        // Les clics de souris servent (ou plus) : inscription de la souris à refaire
+        devices_changed();
     }
 }
 
 /// Le jeu est-il VRAIMENT au premier plan à cet instant (pas il y a 500 ms) ?
 fn game_in_front() -> bool {
-    if FORCE_GAME.load(Ordering::Relaxed) {
-        return true;
-    }
+    FORCE_GAME.load(Ordering::Relaxed) || game_front_pid() != 0
+}
+
+/// PID du jeu suivi s'il est VRAIMENT au premier plan à cet instant, 0 sinon (le mode test n'y compte pas).
+fn game_front_pid() -> u32 {
     let game = GAME_PID.load(Ordering::Relaxed);
     if game == 0 {
-        return false;
+        return 0;
     }
     let mut pid = 0u32;
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return false;
+            return 0;
         }
         let thread = GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == game {
             GAME_LAYOUT.store(GetKeyboardLayout(thread) as isize, Ordering::Relaxed);
         }
     }
-    pid == game
+    if pid == game { game } else { 0 }
 }
 
 fn record(key: u16, down: bool) {
@@ -389,9 +402,24 @@ pub fn set_bindings(list: &[(String, &'static str)]) -> Vec<String> {
             None => errors.push(format!("{text} : touche inconnue")),
         }
     }
-    *BINDINGS.lock() = out;
+    // Un raccourci souris (Mouse4, Mouse5, MouseMiddle) a besoin de la souris dans Raw Input. Noté sous
+    // le verrou : deux listes enregistrées en même temps ne peuvent pas croiser liste et besoin.
+    let mouse = has_mouse_binding(&out);
+    let changed = {
+        let mut b = BINDINGS.lock();
+        *b = out;
+        MOUSE_HOTKEY.swap(mouse, Ordering::SeqCst) != mouse
+    };
     BINDINGS_GEN.fetch_add(1, Ordering::Relaxed);
+    if changed {
+        devices_changed();
+    }
     errors
+}
+
+/// Au moins un raccourci sur un bouton de souris ?
+fn has_mouse_binding(list: &[Binding]) -> bool {
+    list.iter().any(|b| matches!(b.main, Main::Mouse(_)))
 }
 
 /// Ce qu'il faut faire quand un raccourci est pressé (appelé dans le fil des entrées : rendre la main vite).
@@ -463,6 +491,8 @@ struct ThreadState {
     /// Touches tenues (scan code → heure du dernier appui) pour reconnaître les répétitions automatiques
     held: HashMap<u16, f64>,
     warned: bool,
+    /// Souris inscrite au dernier passage (journal : une ligne quand ça change)
+    mouse: Option<bool>,
 }
 
 thread_local! {
@@ -475,30 +505,109 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 pub static ALIVE: AtomicBool = AtomicBool::new(false);
 /// Appuis reçus par Raw Input pendant qu'un jeu est au premier plan (diagnostic).
 static RAW_IN_GAME: AtomicU32 = AtomicU32::new(0);
+/// Jeu (PID) dont Raw Input a déjà livré un appui clavier pendant qu'il était au premier plan : Raw Input
+/// marche pour lui, le secours ne relit plus les touches clavier de l'overlay (0 = pas encore de preuve).
+/// Remis à 0 quand le jeu change (set_game) ou quand l'inscription a dû être refaite.
+static RAW_KEYS_PID: AtomicU32 = AtomicU32::new(0);
+/// Même chose pour les clics : le secours ne relit plus les boutons de souris de l'overlay.
+static RAW_MOUSE_PID: AtomicU32 = AtomicU32::new(0);
 
-fn devices(hwnd: HWND) -> [RAWINPUTDEVICE; 2] {
-    [
-        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd }, // clavier
-        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd }, // souris
-    ]
+// Souris inscrite seulement si elle sert (audit de performances du 2026-12-20) : Raw Input envoie chaque
+// mouvement (1 000 à 8 000 par seconde en jeu) alors qu'on ne lit que les boutons, et seulement pour les
+// touches à l'écran ou un raccourci souris (aucun par défaut). L'inscription est refaite par le fil des
+// entrées lui-même (celui de la fenêtre), prévenu par un message quand l'overlay ou les raccourcis changent.
+
+/// Fenêtre du fil des entrées (0 tant qu'elle n'existe pas, ou après l'arrêt du fil).
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Message à cette fenêtre : « remets l'inscription en accord avec le besoin actuel ».
+const WM_INSCRIPTION: u32 = WM_APP + 1;
+/// Au moins un raccourci utilise un bouton de souris.
+static MOUSE_HOTKEY: AtomicBool = AtomicBool::new(false);
+/// Assistant administrateur : le Rewind principal a besoin de la souris (voir helper_main).
+static HELPER_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// La souris sert-elle ? Touches à l'écran (clics notés), raccourci souris, ou assistant dont le Rewind
+/// principal a besoin de la souris.
+fn mouse_wanted(overlay: bool, mouse_hotkey: bool, helper: bool) -> bool {
+    overlay || mouse_hotkey || helper
 }
 
-fn register(hwnd: HWND) -> bool {
-    let list = devices(hwnd);
-    unsafe { RegisterRawInputDevices(list.as_ptr(), list.len() as u32, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+/// Besoin actuel (SeqCst : voir l'ordre fenêtre / inscription dans start()).
+fn mouse_needed() -> bool {
+    mouse_wanted(OVERLAY.load(Ordering::SeqCst), MOUSE_HOTKEY.load(Ordering::SeqCst), HELPER_MOUSE.load(Ordering::SeqCst))
+}
+
+/// L'overlay ou les raccourcis ont changé : la souris est peut-être devenue utile ou inutile. Le fil des
+/// entrées refait l'inscription (s'il ne tourne pas encore, il lira le besoin en créant sa fenêtre), et
+/// l'assistant administrateur connecté est prévenu.
+fn devices_changed() {
+    let hwnd = WINDOW.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_INSCRIPTION, 0, 0);
+        }
+    }
+    tell_helpers();
+}
+
+/// Inscription : le clavier toujours (raccourcis), la souris seulement si elle sert, sinon retirée.
+/// Deux appels séparés : un souci avec la souris ne doit jamais empêcher les raccourcis clavier.
+fn register(hwnd: HWND, mouse: bool) -> bool {
+    let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+    let keyboard = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x06, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+    let mouse_dev = if mouse {
+        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd }
+    } else {
+        // Retrait : fenêtre nulle obligatoire (sinon erreur 87) ; accepté même si la souris n'était pas
+        // inscrite. Retire aussi l'inscription posée par la fenêtre principale (tao) avant nous : comme
+        // avant, où la nôtre la remplaçait, le fil de l'interface ne reçoit aucun mouvement de souris.
+        RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_REMOVE, hwndTarget: std::ptr::null_mut() }
+    };
+    let keyboard_ok = unsafe { RegisterRawInputDevices(&keyboard, 1, size) != 0 };
+    let mouse_ok = unsafe { RegisterRawInputDevices(&mouse_dev, 1, size) != 0 };
+    keyboard_ok && mouse_ok
+}
+
+/// L'inscription en place est-elle celle voulue ? Clavier vers notre fenêtre (en arrière-plan aussi) ;
+/// souris vers notre fenêtre si elle sert, sinon pas vers elle (celle d'une autre fenêtre n'est pas à nous).
+fn registration_ok(list: &[RAWINPUTDEVICE], hwnd: HWND, mouse: bool) -> bool {
+    let ours = |usage: u16| list.iter().any(|d| d.usUsagePage == 1 && d.usUsage == usage && d.hwndTarget == hwnd && d.dwFlags & RIDEV_INPUTSINK != 0);
+    ours(0x06) && ours(0x02) == mouse
 }
 
 /// L'inscription est faite pour tout le processus : si une autre partie de l'appli (la fenêtre
 /// principale) s'inscrit après nous, on la reprend.
-fn still_registered(hwnd: HWND) -> bool {
+fn still_registered(hwnd: HWND, mouse: bool) -> bool {
     let mut list: [RAWINPUTDEVICE; 8] = unsafe { std::mem::zeroed() };
     let mut n = list.len() as u32;
     let got = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut n, std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
     if got == u32::MAX {
         return false;
     }
-    let ok = |usage: u16| list[..got as usize].iter().any(|d| d.usUsagePage == 1 && d.usUsage == usage && d.hwndTarget == hwnd && d.dwFlags & RIDEV_INPUTSINK != 0);
-    ok(0x06) && ok(0x02)
+    registration_ok(&list[..(got as usize).min(list.len())], hwnd, mouse)
+}
+
+/// Fil des entrées : met l'inscription en accord avec le besoin actuel (rien à faire si elle l'est déjà).
+fn apply_devices(hwnd: HWND) {
+    let mouse = mouse_needed();
+    if !still_registered(hwnd, mouse) && !register(hwnd, mouse) {
+        log::warn!("entrées : inscription Raw Input refusée par Windows");
+    }
+    note_mouse(mouse);
+}
+
+/// Journal : une ligne quand la souris commence ou cesse d'être écoutée.
+fn note_mouse(mouse: bool) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.mouse != Some(mouse) {
+            s.mouse = Some(mouse);
+            log::info!(
+                "entrées : souris {}",
+                if mouse { "écoutée (touches à l'écran ou raccourci souris)" } else { "non écoutée (ni touches à l'écran ni raccourci souris)" }
+            );
+        }
+    });
 }
 
 fn on_keyboard(make: u16, flags: u32, vkey: u16) {
@@ -537,13 +646,20 @@ fn on_keyboard(make: u16, flags: u32, vkey: u16) {
     if let Some((qwerty, _, _)) = KEYS.iter().find(|(_, s, _)| *s != 0 && *s == code) {
         record(*qwerty, !up);
     }
-    if !up && !repeat && GAME_PID.load(Ordering::Relaxed) != 0 && game_in_front() {
-        RAW_IN_GAME.fetch_add(1, Ordering::Relaxed);
-    }
     if !up && !repeat {
+        let game = game_front_pid();
+        if game != 0 {
+            RAW_IN_GAME.fetch_add(1, Ordering::Relaxed);
+            // Raw Input marche pour ce jeu : le secours peut arrêter de relire les touches de l'overlay
+            RAW_KEYS_PID.store(game, Ordering::Relaxed);
+        }
         press(Main::Key(code));
     }
 }
+
+/// Boutons appuyés (pas relâchés) dans un paquet de souris Raw Input.
+const MOUSE_DOWNS: u32 =
+    RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN;
 
 fn on_mouse(buttons: u32) {
     if buttons == 0 {
@@ -551,6 +667,13 @@ fn on_mouse(buttons: u32) {
     }
     if forward([2, buttons as u8, (buttons >> 8) as u8, 0, 0, 0, 0]) {
         return;
+    }
+    if buttons & MOUSE_DOWNS != 0 {
+        // Clic reçu pendant le jeu : le secours peut arrêter de relire les boutons pour l'overlay
+        let game = game_front_pid();
+        if game != 0 {
+            RAW_MOUSE_PID.store(game, Ordering::Relaxed);
+        }
     }
     let pairs: [(u32, u32, u16, Option<u8>); 5] = [
         (RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0x01, None),
@@ -597,19 +720,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER => {
+            // Inscription perdue (une autre partie de l'appli s'est inscrite après nous) ou pas à jour
+            // (message manqué) : on la refait. Appels à Windows hors de l'emprunt de ST.
+            let mouse = mouse_needed();
+            let redo = !still_registered(hwnd, mouse);
+            let ok = redo && register(hwnd, mouse);
+            if redo {
+                // Raw Input a pu manquer des appuis : le secours relit l'overlay jusqu'à la prochaine preuve
+                RAW_KEYS_PID.store(0, Ordering::Relaxed);
+                RAW_MOUSE_PID.store(0, Ordering::Relaxed);
+            }
             ST.with(|s| {
                 let mut s = s.borrow_mut();
-                if !still_registered(hwnd) {
-                    let ok = register(hwnd);
-                    if !s.warned {
-                        s.warned = true;
-                        log::warn!("entrées : inscription reprise ({})", if ok { "ok" } else { "échec" });
-                    }
+                if redo && !s.warned {
+                    s.warned = true;
+                    log::warn!("entrées : inscription reprise ({})", if ok { "ok" } else { "échec" });
                 }
                 // Touches notées tenues depuis plus de 30 s sans répétition : relâchement manqué
                 let now = util::now();
                 s.held.retain(|_, t| now - *t < 30.0);
             });
+            if redo {
+                note_mouse(mouse);
+            }
+            0
+        }
+        WM_INSCRIPTION => {
+            apply_devices(hwnd);
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -633,17 +770,23 @@ pub fn start() {
             RUNNING.store(false, Ordering::SeqCst);
             return;
         }
-        if register(hwnd) {
+        // La fenêtre d'abord, le besoin ensuite (SeqCst des deux côtés) : un overlay ou des raccourcis
+        // changés pendant le démarrage sont forcément vus, soit ici, soit par le message WM_INSCRIPTION.
+        WINDOW.store(hwnd as isize, Ordering::SeqCst);
+        let mouse = mouse_needed();
+        if register(hwnd, mouse) {
             log::info!("entrées : raccourcis et touches prêts (Raw Input)");
         } else {
             log::warn!("entrées : inscription Raw Input refusée par Windows");
         }
+        note_mouse(mouse);
         SetTimer(hwnd, 1, 3000, None);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        WINDOW.store(0, Ordering::SeqCst);
         RUNNING.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {
@@ -669,6 +812,44 @@ static FORWARD: Mutex<Option<std::net::TcpStream>> = Mutex::new(None);
 pub static HELPER_ON: AtomicBool = AtomicBool::new(false);
 /// Premier plan « administrateur » (cache : pid → élevé).
 static FG_ELEVATED: Mutex<(u32, bool)> = Mutex::new((0, false));
+
+// Rewind principal → assistant (audit de performances du 2026-12-20) : l'assistant n'écoute la souris que si
+// elle sert au principal. Un octet par consigne, sur la connexion déjà ouverte : à la connexion, puis à
+// chaque changement de l'overlay ou des raccourcis. Un assistant plus ancien lit ces octets et les ignore.
+const HELPER_MOUSE_ON: u8 = 0xA1;
+const HELPER_MOUSE_OFF: u8 = 0xA0;
+/// Rewind principal : connexions des assistants (numéro, copie de la connexion pour leur écrire).
+static HELPER_LINKS: Mutex<Vec<(u64, std::net::TcpStream)>> = Mutex::new(Vec::new());
+static HELPER_LINK_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Consigne « souris » à envoyer à l'assistant selon le besoin actuel.
+fn helper_order() -> u8 {
+    if mouse_needed() { HELPER_MOUSE_ON } else { HELPER_MOUSE_OFF }
+}
+
+/// Prévient les assistants connectés du besoin actuel (sous le verrou : un assistant qui se connecte au
+/// même moment reçoit forcément le dernier besoin, voir helper_link).
+fn tell_helpers() {
+    use std::io::Write;
+    let mut links = HELPER_LINKS.lock();
+    if links.is_empty() {
+        return;
+    }
+    let order = [helper_order()];
+    for (_, w) in links.iter_mut() {
+        // Erreur : assistant parti, son fil de lecture le retire de la liste
+        let _ = w.write_all(&order);
+    }
+}
+
+/// Assistant : dernière consigne « souris » d'un paquet reçu du Rewind principal (None : aucune).
+fn helper_mouse_order(bytes: &[u8]) -> Option<bool> {
+    bytes.iter().rev().find_map(|b| match *b {
+        HELPER_MOUSE_ON => Some(true),
+        HELPER_MOUSE_OFF => Some(false),
+        _ => None,
+    })
+}
 
 fn forward(msg: [u8; 7]) -> bool {
     use std::io::Write;
@@ -744,13 +925,24 @@ fn rand_u64() -> u64 {
 }
 
 fn helper_link(mut s: std::net::TcpStream, token: &str) {
-    use std::io::Read;
+    use std::io::{Read, Write};
     let mut got = vec![0u8; token.len()];
     if s.read_exact(&mut got).is_err() || got != token.as_bytes() {
         return; // pas notre assistant
     }
     HELPER_ON.store(true, Ordering::SeqCst);
     log::info!("entrées : assistant administrateur connecté (touches des jeux lancés en administrateur)");
+    // Souris utile ou pas : dit tout de suite à l'assistant, puis à chaque changement (tell_helpers)
+    let id = HELPER_LINK_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(w) = s.try_clone() {
+        // Jamais bloqué longtemps sur un assistant figé (un octet par consigne : n'arrive pas en pratique)
+        let _ = w.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+        let mut links = HELPER_LINKS.lock();
+        links.push((id, w));
+        if let Some((_, w)) = links.last_mut() {
+            let _ = w.write_all(&[helper_order()]);
+        }
+    }
     let mut msg = [0u8; 7];
     while s.read_exact(&mut msg).is_ok() {
         // Seulement quand une fenêtre administrateur est devant : sinon Rewind reçoit déjà tout lui-même
@@ -764,6 +956,7 @@ fn helper_link(mut s: std::net::TcpStream, token: &str) {
             _ => {}
         }
     }
+    HELPER_LINKS.lock().retain(|(i, _)| *i != id);
     HELPER_ON.store(false, Ordering::SeqCst);
     log::warn!("entrées : assistant administrateur déconnecté");
 }
@@ -788,11 +981,24 @@ pub fn helper_main() -> i32 {
     let Some(s) = stream else { return 1 };
     let Ok(watch) = s.try_clone() else { return 1 };
     *FORWARD.lock() = Some(s);
+    // Souris écoutée comme avant tant que le Rewind principal n'a rien dit (un principal plus ancien ne dit
+    // rien) ; un principal à jour envoie son besoin dès la connexion, puis à chaque changement.
+    HELPER_MOUSE.store(true, Ordering::SeqCst);
     start();
-    // Bloque jusqu'à la fermeture de la connexion par Rewind
+    // Bloque jusqu'à la fermeture de la connexion par Rewind, en lisant ses consignes « souris »
     let mut watch = watch;
     let mut buf = [0u8; 16];
-    while matches!(watch.read(&mut buf), Ok(n) if n > 0) {}
+    loop {
+        let n = match watch.read(&mut buf) {
+            Ok(n) if n > 0 => n,
+            _ => break,
+        };
+        if let Some(want) = helper_mouse_order(&buf[..n])
+            && HELPER_MOUSE.swap(want, Ordering::SeqCst) != want
+        {
+            devices_changed();
+        }
+    }
     0
 }
 
@@ -810,10 +1016,20 @@ fn vk_of(main: Main, layout: isize) -> i32 {
     }
 }
 
+/// Touches de l'overlay encore à relire par le secours : (clavier, boutons de souris). Audit de performances
+/// du 2026-12-20 : quand Raw Input a déjà livré un appui (ou un clic) de CE jeu, il marche pour lui, relire
+/// ces 33 touches toutes les 8 ms ne sert plus. `game` = 0 (mode test) : aucune preuve possible, tout est relu.
+fn overlay_polling(overlay: bool, game: u32, keys_seen: u32, mouse_seen: u32) -> (bool, bool) {
+    let proven = |pid: u32| game != 0 && pid == game;
+    (overlay && !proven(keys_seen), overlay && !proven(mouse_seen))
+}
+
 /// Secours pendant le jeu : certains jeux (CS2) empêchent Windows de transmettre les touches aux autres
 /// programmes (Raw Input muet : F8 sans effet en partie, touches à l'écran vides, alors que tout marche
 /// sur le bureau). Quand un jeu est au premier plan, on lit donc l'état réel des touches toutes les 8 ms
 /// (GetAsyncKeyState). Les doublons avec Raw Input sont filtrés (anti-rebond des raccourcis, état tenu).
+/// Les raccourcis sont TOUJOURS relus (un clip manqué est le pire cas) ; les touches de l'overlay
+/// seulement tant que Raw Input n'a pas prouvé qu'il marche pour ce jeu (overlay_polling).
 fn poll_loop() {
     // 2026-11-24 : 125 tours par seconde en jeu. Les codes des touches (MapVirtualKeyExW) et la liste
     // des raccourcis ne sont plus recalculés à chaque tour, et plus aucune allocation par tour :
@@ -821,10 +1037,14 @@ fn poll_loop() {
     let mut hot_prev: HashMap<i32, bool> = HashMap::new();
     let mut key_prev: HashMap<u16, bool> = HashMap::new();
     let mut hot_vks: Vec<(Main, i32)> = Vec::new();
-    let mut key_vks: Vec<(u16, i32)> = Vec::new();
+    // (code QWERTY, touche Windows, bouton de souris ?)
+    let mut key_vks: Vec<(u16, i32, bool)> = Vec::new();
     let mut state: Vec<(u16, bool)> = Vec::with_capacity(KEYS.len());
     let mut cached: Option<(isize, u64)> = None;
+    // Touches de l'overlay relues au tour précédent (clavier, souris)
+    let mut polled = (false, false);
     let mut noted = false;
+    let mut noted_raw = false;
     // Diagnostic : après 2 min de jeu au premier plan, une ligne dit si des touches ont été vues
     // (lues directement / reçues par Raw Input) : le journal dira où ça bloque chez l'utilisateur.
     let (mut front_ms, mut seen_poll, mut reported) = (0u64, 0u32, false);
@@ -851,7 +1071,10 @@ fn poll_loop() {
         if cached != Some((layout, generation)) {
             cached = Some((layout, generation));
             hot_vks = BINDINGS.lock().iter().map(|b| (b.main, vk_of(b.main, layout))).collect();
-            key_vks = KEYS.iter().map(|(qwerty, sc, _)| (*qwerty, if *sc == 0 { *qwerty as i32 } else { vk_of(Main::Key(*sc), layout) })).collect();
+            key_vks = KEYS
+                .iter()
+                .map(|(qwerty, sc, _)| (*qwerty, if *sc == 0 { *qwerty as i32 } else { vk_of(Main::Key(*sc), layout) }, *sc == 0))
+                .collect();
         }
         let down = |vk: i32| vk != 0 && unsafe { GetAsyncKeyState(vk) } < 0;
         // Raccourcis : un passage « relâché → appuyé » = un appui
@@ -867,10 +1090,32 @@ fn poll_loop() {
                 press(main);
             }
         }
-        // Touches à l'écran (Maj gauche / droite = une seule touche)
-        if OVERLAY.load(Ordering::Relaxed) {
+        // Touches à l'écran (Maj gauche / droite = une seule touche), tant que Raw Input n'a pas fait ses preuves
+        let overlay = OVERLAY.load(Ordering::Relaxed);
+        let now_polled = overlay_polling(
+            overlay,
+            GAME_PID.load(Ordering::Relaxed),
+            RAW_KEYS_PID.load(Ordering::Relaxed),
+            RAW_MOUSE_PID.load(Ordering::Relaxed),
+        );
+        if now_polled != polled {
+            // Lecture coupée ou reprise : on repart de l'état réel des touches, pas d'un état vieux de
+            // plusieurs minutes (record() ignore ce qui est déjà noté : rien n'est compté deux fois)
+            polled = now_polled;
+            key_prev.clear();
+        }
+        let (poll_keys, poll_mouse) = now_polled;
+        if !noted_raw && overlay && !poll_keys {
+            noted_raw = true;
+            log::info!("entrées : Raw Input marche pour ce jeu, le secours ne relit plus les touches à l'écran (raccourcis toujours relus)");
+        }
+        if poll_keys || poll_mouse {
             state.clear();
-            for &(k, vk) in &key_vks {
+            for &(k, vk, mouse) in &key_vks {
+                let wanted = if mouse { poll_mouse } else { poll_keys };
+                if !wanted {
+                    continue;
+                }
                 let d = down(vk);
                 match state.iter_mut().find(|e| e.0 == k) {
                     Some(e) => e.1 |= d,
@@ -1014,27 +1259,47 @@ pub fn self_test() -> i32 {
 mod tests {
     use super::*;
 
-    /// Les tests qui changent la liste des raccourcis passent l'un après l'autre
+    /// Les tests qui changent l'état commun (raccourcis, overlay, jeu, fenêtre des entrées) passent l'un
+    /// après l'autre
     static BINDINGS_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn assistant_administrateur_relaie_les_raccourcis() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let _seul = BINDINGS_TEST.lock();
         static GOT: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
         on_hotkey(|a| GOT.lock().push(a));
+        set_overlay(false);
         assert!(set_bindings(&[("F15".to_string(), "clip")]).is_empty());
         serve_helper();
         let info: HelperInfo = serde_json::from_str(&std::fs::read_to_string(helper_file()).unwrap()).unwrap();
-        // Mauvais jeton : ignoré
+        // Mauvais jeton : ignoré, et il ne reçoit aucune consigne
         let mut bad = std::net::TcpStream::connect(("127.0.0.1", info.port)).unwrap();
         bad.write_all(&b"x".repeat(info.token.len())).unwrap();
         bad.write_all(&[1, 0x66, 0, 0, 0, 0x7E, 0]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(GOT.lock().is_empty(), "un inconnu ne déclenche rien");
-        // Assistant : F15 (position 0x66) appuyé puis relâché
+        bad.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        assert!(!matches!(bad.read(&mut [0u8; 1]), Ok(1..)), "un inconnu ne reçoit rien");
+        // Assistant : reçoit tout de suite le besoin de souris, puis chaque changement
         let mut s = std::net::TcpStream::connect(("127.0.0.1", info.port)).unwrap();
         s.write_all(info.token.as_bytes()).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        let order = |s: &mut std::net::TcpStream| {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).expect("consigne souris reçue");
+            b[0]
+        };
+        assert_eq!(order(&mut s), HELPER_MOUSE_OFF, "F15 seul, sans overlay : pas de souris");
+        set_bindings(&[("F15".to_string(), "clip"), ("Mouse5".to_string(), "bookmark")]);
+        assert_eq!(order(&mut s), HELPER_MOUSE_ON, "raccourci souris ajouté");
+        set_bindings(&[("F15".to_string(), "clip")]);
+        assert_eq!(order(&mut s), HELPER_MOUSE_OFF);
+        set_overlay(true);
+        assert_eq!(order(&mut s), HELPER_MOUSE_ON, "touches à l'écran : clics notés");
+        set_overlay(false);
+        assert_eq!(order(&mut s), HELPER_MOUSE_OFF);
+        // F15 (position 0x66) appuyé puis relâché
         s.write_all(&[1, 0x66, 0, 0, 0, 0x7E, 0]).unwrap();
         s.write_all(&[1, 0x66, 0, 1, 0, 0x7E, 0]).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1047,6 +1312,7 @@ mod tests {
 
     #[test]
     fn etat_au_debut_et_repetitions() {
+        let _seul = BINDINGS_TEST.lock();
         FORCE_GAME.store(true, Ordering::Relaxed);
         OVERLAY.store(true, Ordering::Relaxed);
         EVENTS.lock().clear();
@@ -1110,5 +1376,164 @@ mod tests {
         let errors = set_bindings(&[("F8".into(), "clip"), ("F8".into(), "bookmark"), ("Ctrl+Truc".into(), "session")]);
         assert_eq!(errors.len(), 2, "{errors:?}");
         set_bindings(&[]);
+    }
+
+    /// Audit de performances du 2026-12-20 : la souris n'est demandée que si elle sert.
+    #[test]
+    fn souris_utile_ou_pas() {
+        let _seul = BINDINGS_TEST.lock();
+        assert!(!mouse_wanted(false, false, false));
+        assert!(mouse_wanted(true, false, false), "touches à l'écran");
+        assert!(mouse_wanted(false, true, false), "raccourci souris");
+        assert!(mouse_wanted(false, false, true), "assistant : le Rewind principal veut la souris");
+        set_overlay(false);
+        // Réglages par défaut : F8 et des Alt+… → pas de souris
+        set_bindings(&[("F8".into(), "clip"), ("Alt+F10".into(), "clip_long"), ("Alt+F9".into(), "bookmark"), ("".into(), "session")]);
+        assert!(!mouse_needed(), "aucun raccourci souris, overlay coupé");
+        for mouse in ["Mouse4", "Mouse5", "MouseMiddle", "Alt+Mouse4", "Ctrl+Shift+MouseMiddle"] {
+            set_bindings(&[("F8".into(), "clip"), (mouse.into(), "session")]);
+            assert!(mouse_needed(), "{mouse}");
+        }
+        // Raccourci souris illisible ou en double : seul ce qui est gardé compte
+        set_bindings(&[("F8".into(), "clip"), ("F8+Mouse4".into(), "session")]);
+        assert!(!mouse_needed(), "raccourci refusé : pas de souris");
+        set_bindings(&[("Mouse4".into(), "clip"), ("Mouse4".into(), "session")]);
+        assert!(mouse_needed(), "le premier Mouse4 est gardé");
+        set_bindings(&[("F8".into(), "clip")]);
+        assert!(!mouse_needed(), "raccourci souris retiré");
+        set_overlay(true);
+        assert!(mouse_needed(), "touches à l'écran : les clics sont notés");
+        set_overlay(false);
+        assert!(!mouse_needed());
+        set_bindings(&[]);
+    }
+
+    #[test]
+    fn inscription_attendue() {
+        let me = 0x1234usize as HWND;
+        let other = 0x5678usize as HWND;
+        let dev = |usage: u16, flags: u32, hwnd: HWND| RAWINPUTDEVICE { usUsagePage: 1, usUsage: usage, dwFlags: flags, hwndTarget: hwnd };
+        let kb = dev(0x06, RIDEV_INPUTSINK, me);
+        let ms = dev(0x02, RIDEV_INPUTSINK, me);
+        assert!(registration_ok(&[ms, kb], me, true));
+        assert!(!registration_ok(&[kb], me, true), "souris attendue mais absente");
+        assert!(registration_ok(&[kb], me, false), "clavier seul : c'est ce qu'on veut");
+        assert!(!registration_ok(&[kb, ms], me, false), "souris inscrite pour rien : à retirer");
+        assert!(registration_ok(&[kb, dev(0x02, 0, other)], me, false), "souris d'une autre fenêtre : pas la nôtre, pas touchée");
+        assert!(!registration_ok(&[dev(0x06, 0, other), ms], me, true), "clavier repris par une autre fenêtre");
+        assert!(!registration_ok(&[dev(0x06, 0, me)], me, false), "sans INPUTSINK : rien en arrière-plan");
+        assert!(!registration_ok(&[], me, false));
+    }
+
+    #[test]
+    fn consignes_de_l_assistant() {
+        assert_eq!(helper_mouse_order(&[]), None);
+        assert_eq!(helper_mouse_order(&[HELPER_MOUSE_ON]), Some(true));
+        assert_eq!(helper_mouse_order(&[HELPER_MOUSE_OFF]), Some(false));
+        assert_eq!(helper_mouse_order(&[HELPER_MOUSE_ON, HELPER_MOUSE_OFF]), Some(false), "la dernière consigne gagne");
+        assert_eq!(helper_mouse_order(&[HELPER_MOUSE_OFF, HELPER_MOUSE_ON, 0x42]), Some(true), "octet inconnu ignoré");
+        assert_eq!(helper_mouse_order(&[0, 0x42]), None);
+    }
+
+    /// Audit de performances du 2026-12-20 : le secours ne relit les touches de l'overlay que tant que
+    /// Raw Input n'a pas prouvé qu'il marche pour CE jeu ; les raccourcis, eux, sont toujours relus.
+    #[test]
+    fn secours_overlay_tant_que_raw_input_n_a_rien_prouve() {
+        assert_eq!(overlay_polling(false, 100, 0, 0), (false, false), "overlay coupé : rien à relire");
+        assert_eq!(overlay_polling(true, 0, 0, 0), (true, true), "pas de jeu suivi (mode test) : tout est relu");
+        assert_eq!(overlay_polling(true, 100, 0, 0), (true, true), "Raw Input pas encore prouvé");
+        assert_eq!(overlay_polling(true, 100, 100, 0), (false, true), "clavier prouvé, souris pas encore");
+        assert_eq!(overlay_polling(true, 100, 0, 100), (true, false));
+        assert_eq!(overlay_polling(true, 100, 100, 100), (false, false));
+        assert_eq!(overlay_polling(true, 104, 100, 100), (true, true), "preuve d'un autre jeu : ne compte pas");
+
+        let _seul = BINDINGS_TEST.lock();
+        set_overlay(false);
+        set_bindings(&[]);
+        // Remise à zéro quand le jeu change
+        set_game(100);
+        RAW_KEYS_PID.store(100, Ordering::Relaxed);
+        RAW_MOUSE_PID.store(100, Ordering::Relaxed);
+        set_game(100);
+        assert_eq!((RAW_KEYS_PID.load(Ordering::Relaxed), RAW_MOUSE_PID.load(Ordering::Relaxed)), (100, 100), "même jeu (toutes les 500 ms) : preuve gardée");
+        set_game(0);
+        assert_eq!((RAW_KEYS_PID.load(Ordering::Relaxed), RAW_MOUSE_PID.load(Ordering::Relaxed)), (0, 0), "plus de jeu devant : preuve oubliée");
+        set_game(100);
+        RAW_KEYS_PID.store(100, Ordering::Relaxed);
+        set_game(104);
+        assert_eq!(RAW_KEYS_PID.load(Ordering::Relaxed), 0, "autre jeu : preuve oubliée");
+
+        // Preuve donnée par un vrai appui reçu (on_keyboard / on_mouse) pendant que le « jeu » est devant :
+        // la fenêtre au premier plan sert de jeu (si l'écran est verrouillé, il n'y en a pas : partie sautée)
+        let fg = unsafe {
+            let h = GetForegroundWindow();
+            let mut pid = 0u32;
+            if !h.is_null() {
+                GetWindowThreadProcessId(h, &mut pid);
+            }
+            pid
+        };
+        if fg != 0 {
+            set_game(fg);
+            on_keyboard(0x11, 0, 0x57); // W appuyé
+            on_keyboard(0x11, RI_KEY_BREAK, 0x57);
+            assert_eq!(RAW_KEYS_PID.load(Ordering::Relaxed), fg, "appui reçu par Raw Input pendant le jeu");
+            assert_eq!(RAW_MOUSE_PID.load(Ordering::Relaxed), 0, "pas encore de clic");
+            on_mouse(0); // simple mouvement : pas une preuve
+            assert_eq!(RAW_MOUSE_PID.load(Ordering::Relaxed), 0);
+            on_mouse(RI_MOUSE_LEFT_BUTTON_DOWN);
+            on_mouse(RI_MOUSE_LEFT_BUTTON_UP);
+            assert_eq!(RAW_MOUSE_PID.load(Ordering::Relaxed), fg, "clic reçu par Raw Input pendant le jeu");
+            assert_eq!(overlay_polling(true, fg, RAW_KEYS_PID.load(Ordering::Relaxed), RAW_MOUSE_PID.load(Ordering::Relaxed)), (false, false));
+        }
+        set_game(0);
+        assert_eq!((RAW_KEYS_PID.load(Ordering::Relaxed), RAW_MOUSE_PID.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    /// Vraie inscription auprès de Windows (fil des entrées démarré dans le processus de test) : la souris
+    /// suit l'overlay et les raccourcis à chaud, le clavier reste toujours inscrit.
+    #[test]
+    fn souris_inscrite_seulement_si_utile() {
+        let _seul = BINDINGS_TEST.lock();
+        // Un vrai appui de l'utilisateur pendant le test ne déclenche rien ; fil arrêté même en cas d'échec
+        struct Fin;
+        impl Drop for Fin {
+            fn drop(&mut self) {
+                stop();
+                pause_hotkeys(false);
+            }
+        }
+        pause_hotkeys(true);
+        let _fin = Fin;
+        // Attente bornée à 1,5 s, moins que la minuterie de 3 s : c'est bien le message WM_INSCRIPTION
+        // qui refait l'inscription, pas la vérification périodique
+        let wait = |f: &dyn Fn() -> bool| {
+            (0..75).any(|_| {
+                let ok = f();
+                if !ok {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                ok
+            })
+        };
+        set_overlay(false);
+        set_bindings(&[("F15".into(), "clip")]);
+        start();
+        assert!(wait(&|| WINDOW.load(Ordering::SeqCst) != 0), "fenêtre des entrées créée");
+        let hwnd = WINDOW.load(Ordering::SeqCst) as HWND;
+        assert!(wait(&|| still_registered(hwnd, false)), "au départ : clavier seul");
+        set_overlay(true);
+        assert!(wait(&|| still_registered(hwnd, true)), "touches à l'écran : souris inscrite");
+        set_overlay(false);
+        assert!(wait(&|| still_registered(hwnd, false)), "overlay coupé : souris retirée, clavier gardé");
+        set_bindings(&[("F15".into(), "clip"), ("Mouse4".into(), "session")]);
+        assert!(wait(&|| still_registered(hwnd, true)), "raccourci souris : souris inscrite");
+        set_bindings(&[("F15".into(), "clip")]);
+        assert!(wait(&|| still_registered(hwnd, false)), "raccourci souris retiré");
+        set_bindings(&[]);
+        assert!(wait(&|| still_registered(hwnd, false)), "sans raccourci : le clavier reste inscrit");
+        stop();
+        assert!(wait(&|| !RUNNING.load(Ordering::SeqCst)), "fil arrêté");
+        assert_eq!(WINDOW.load(Ordering::SeqCst), 0);
     }
 }

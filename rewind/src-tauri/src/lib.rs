@@ -250,6 +250,17 @@ fn play_sound(settings: &Settings) {
     play_file(&clip_sound(&settings.clip_sound, settings.sound_volume));
 }
 
+/// Son d'erreur (son système « Arrêt critique », distinct du son de clip) : un clip annoncé par le son joué
+/// dès F8 a finalement échoué (relecture du 2026-12-20). Asynchrone, comme PlaySoundW.
+fn play_error_sound() {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONHAND;
+    // SAFETY : simple demande de son système, sans pointeur
+    unsafe {
+        MessageBeep(MB_ICONHAND);
+    }
+}
+
 /// Réglages : importer son propre son de clip (n'importe quel fichier son : converti, 3 s au plus).
 #[tauri::command(async)]
 fn sound_import(app: AppHandle, state: State<AppState>, path: String) -> Res<String> {
@@ -298,15 +309,17 @@ fn sound_preview(state: State<AppState>, kind: String) {
 // ---------------------------------------------------------------------------
 
 /// Sauvegarde la période [start, end] (heures absolues). S'exécute dans un fil séparé.
-fn save_clip(app: AppHandle, start: f64, end: f64, title: Option<String>, game: Option<String>, kind: &str, markers: Vec<(f64, String, String)>) {
+/// `sound_played` : le son de confirmation a déjà été joué à l'appui du raccourci (voir `clip_last`).
+fn save_clip(app: AppHandle, start: f64, end: f64, title: Option<String>, game: Option<String>, kind: &str, markers: Vec<(f64, String, String)>, sound_played: bool) {
     let kind = kind.to_string();
     std::thread::spawn(move || {
-        save_clip_blocking(&app, start, end, title, game, &kind, markers);
+        save_clip_blocking(&app, start, end, title, game, &kind, markers, sound_played);
     });
 }
 
 /// Même chose, en attendant le résultat (renvoie le clip créé).
-fn save_clip_blocking(app: &AppHandle, start: f64, end: f64, title: Option<String>, game: Option<String>, kind: &str, markers: Vec<(f64, String, String)>) -> Option<Clip> {
+#[allow(clippy::too_many_arguments)]
+fn save_clip_blocking(app: &AppHandle, start: f64, end: f64, title: Option<String>, game: Option<String>, kind: &str, markers: Vec<(f64, String, String)>, sound_played: bool) -> Option<Clip> {
     let kind = kind.to_string();
     {
         let state = app.state::<AppState>();
@@ -336,7 +349,9 @@ fn save_clip_blocking(app: &AppHandle, start: f64, end: f64, title: Option<Strin
             Ok((clip, truncated)) => {
                 // La fiche d'abord (audit 0.4.12) : le clip n'est annoncé qu'une fois dans la bibliothèque
                 let indexed = state.library.lock().add(clip.clone());
-                play_sound(&settings);
+                if !sound_played {
+                    play_sound(&settings);
+                }
                 let mut t = toast_for(&clip, "saved");
                 if !complete {
                     t.subtitle = format!("{} · {}", t.subtitle, tr(&settings, "fin du clip incomplète", "end of clip incomplete"));
@@ -354,6 +369,11 @@ fn save_clip_blocking(app: &AppHandle, start: f64, end: f64, title: Option<Strin
                 Some(clip)
             }
             Err(e) => {
+                // Le son de réussite a déjà été joué à l'appui (clip_last) : un son d'erreur le corrige. Sinon,
+                // notification en jeu coupée et fenêtre fermée, rien ne préviendrait que le clip manque.
+                if sound_played {
+                    play_error_sound();
+                }
                 toast::show(app, &settings, toast::Toast { state: "failed".into(), title: tr(&settings, "Clip impossible", "Clip failed"), subtitle: format!("{e:#}"), ..Default::default() });
                 log::warn!("clip impossible : {e:#}");
                 let _ = app.emit("clip-failed", format!("{e:#}"));
@@ -423,10 +443,27 @@ fn tr(s: &Settings, fr: &str, en: &str) -> String {
 fn clip_last(app: &AppHandle, seconds: u32) {
     let now = util::now();
     let _ = app.emit("clip-started", seconds);
-    {
+    let sound_now = {
         let state = app.state::<AppState>();
         let settings = state.settings.lock().clone();
-        let game = state.recorder.lock().main_app(now - seconds as f64, now);
+        let (game, ready) = {
+            let r = state.recorder.lock();
+            let st = r.status();
+            // Tampon récent : le dernier segment lu finit il y a moins de 3 s (enregistrement normal : 1 à 2 s).
+            // Sinon (reprise après une longue pause, capture relancée, sortie de veille), la période demandée
+            // peut ne pas être dans le tampon et le clip échouer (relecture du 2026-12-20).
+            let fresh = r.segments.back().is_some_and(|s| s.end >= now - 3.0);
+            (r.main_app(now - seconds as f64, now), st.recording && st.buffered > 0.0 && fresh)
+        };
+        // Son de confirmation dès l'appui, plus à la fin de l'assemblage (2026-12-20, demande de
+        // l'utilisateur : le clip doit paraître immédiat). Seulement si l'enregistrement tourne avec un
+        // tampon récent, et si le son de clip est activé (sinon aucun son, pas même le son d'erreur) ; dans
+        // les autres cas le son reste joué à la fin, si le clip réussit. Un échec après ce son joue un son
+        // d'erreur (save_clip_blocking), en plus de la notification « Clip impossible ».
+        let sound_now = ready && settings.sound_on_clip && settings.sound_volume > 0;
+        if sound_now {
+            play_sound(&settings);
+        }
         toast::show(app, &settings, toast::Toast {
             state: "saving".into(),
             title: if util::english(&settings.language) { format!("Last {seconds} seconds") } else { format!("{seconds} dernières secondes") },
@@ -435,10 +472,11 @@ fn clip_last(app: &AppHandle, seconds: u32) {
             seconds: seconds as f64,
             ..Default::default()
         });
-    }
+        sound_now
+    };
     let mut markers = kills_between(now - seconds as f64, now);
     markers.push((now, "manual".into(), "Raccourci".into()));
-    save_clip(app.clone(), now - seconds as f64, now, None, None, "manual", markers);
+    save_clip(app.clone(), now - seconds as f64, now, None, None, "manual", markers, sound_now);
 }
 
 fn screenshot(app: &AppHandle) {
@@ -549,7 +587,7 @@ fn finish_hold(app: &AppHandle, hold: Hold, title: String, kind: &'static str) {
         markers.retain(|m| m.0 >= hold.start - 1.0);
         markers.sort_by(|a, b| a.0.total_cmp(&b.0));
         let game = (!hold.game.is_empty()).then(|| hold.game.clone());
-        save_clip_blocking(&app, hold.start, end, Some(title), game, kind, markers);
+        save_clip_blocking(&app, hold.start, end, Some(title), game, kind, markers, false);
         update_hold(&app);
         let _ = app.emit("hold-changed", ());
     });
@@ -794,6 +832,11 @@ fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Settings)
     settings.sanitize();
     settings.save().map_err(err)?;
     let old = std::mem::replace(&mut *state.settings.lock(), settings.clone());
+    // Fil du partage entre amis : il dort maintenant jusqu'à sa prochaine relève (audit de performances du
+    // 2026-12-20) ; un partage activé ou coupé ici le réveille tout de suite
+    if old.share_enabled != settings.share_enabled {
+        amis::wake();
+    }
     state.recorder.lock().apply_settings(settings.clone());
     let hotkey_errors = register_hotkeys(&app, &settings);
     if old.input_overlay != settings.input_overlay {
@@ -805,18 +848,35 @@ fn save_settings(app: AppHandle, state: State<AppState>, mut settings: Settings)
         let al = app.autolaunch();
         let _ = if settings.launch_at_startup { al.enable() } else { al.disable() };
     }
+    // Notification en jeu : sa fenêtre n'existe que si l'option est active (toast::apply_setting)
+    if old.notify_overlay != settings.notify_overlay {
+        toast::apply_setting(&app);
+    }
+    // Fichier de liaison CS2 : écrit seulement quand l'option s'active ou que le port change (audit de
+    // performances du 2026-12-20 : avant, à CHAQUE réglage enregistré, avec la recherche des installations
+    // de CS2). Le fichier ne dépend que du port et du jeton ; il est aussi vérifié à chaque lancement et
+    // par le bouton « Réinstaller le lien » de la page CS2.
     let mut cs2_files = Vec::new();
-    if settings.cs2.enabled {
+    if settings.cs2.enabled && (!old.cs2.enabled || old.cs2.port != settings.cs2.port) {
         cs2_files = cs2::install_config(settings.cs2.port, &cs2::token());
     }
     if let Some(tx) = state.cs2_tx.lock().as_ref() {
         let _ = tx.send(settings.cs2.effective());
     }
     if old.clip_folder != settings.clip_folder {
-        let mut lib = state.library.lock();
-        lib.scan(&PathBuf::from(&settings.clip_folder));
-        lib.sort();
-        let _ = lib.save();
+        // Sous le verrou, simple parcours du nouveau dossier (audit de performances du 2026-12-20 : un FFprobe
+        // par vidéo bloquait la bibliothèque, et les clips au raccourci, de 30 s à plusieurs minutes) ;
+        // durées et miniatures ensuite, hors verrou.
+        {
+            let mut lib = state.library.lock();
+            lib.scan_with(&PathBuf::from(&settings.clip_folder), false);
+            lib.sort();
+            let _ = lib.save();
+        }
+        let handle = app.clone();
+        library::fill_missing_later(Arc::clone(&state.library), move || {
+            let _ = handle.emit("library-changed", ());
+        });
     }
     let _ = app.emit("settings-changed", settings);
     Ok(SaveResult { hotkey_errors, cs2_files })
@@ -1040,13 +1100,17 @@ fn delete_collection(state: State<AppState>, name: String) -> Res<Vec<Clip>> {
     Ok(changed)
 }
 
+/// Envoie des clips à la Corbeille. La Corbeille se fait hors verrou, en un seul envoi, et l'index n'est
+/// réécrit qu'une fois (audit de performances du 2026-12-20 : voir `library::delete_clips`).
 #[tauri::command(async)]
-fn delete_clips(state: State<AppState>, ids: Vec<String>) -> Res<()> {
-    let mut lib = state.library.lock();
-    for id in ids {
-        lib.remove(&id).map_err(err)?;
+fn delete_clips(app: AppHandle, state: State<AppState>, ids: Vec<String>) -> Res<()> {
+    let (removed, res) = library::delete_clips(&state.library, &ids);
+    // Échec partiel : l'interface garde toute sa liste en cas d'erreur ; elle la relit pour ne plus montrer
+    // les clips déjà partis à la Corbeille
+    if res.is_err() && removed > 0 {
+        let _ = app.emit("library-changed", ());
     }
-    Ok(())
+    res.map_err(err)
 }
 
 fn clip_path(state: &State<AppState>, id: &str) -> Res<PathBuf> {
@@ -1154,6 +1218,11 @@ fn progress_fn(app: &AppHandle, op: &str) -> impl Fn(f64) + use<> {
 /// Coupe à l'image près (ré-encodage rapide) : une copie directe ne coupe que sur les images clés.
 pub fn shorten_file(source: &Clip, start: f64, end: f64, progress: &dyn Fn(f64)) -> anyhow::Result<Clip> {
     use anyhow::Context;
+    // Index gardé tel quel (illisible au démarrage) : la nouvelle durée et les repères recalés ne seraient pas
+    // retenus, et au lancement suivant la fiche ne correspondrait plus au fichier raccourci (audit du 2026-12-20)
+    if library::index_held() {
+        anyhow::bail!(library::INDEX_HELD);
+    }
     let src = PathBuf::from(&source.path);
     let full = ffmpeg::duration(&src).unwrap_or(source.duration);
     let (start, end) = (start.max(0.0), end.min(full));
@@ -1238,6 +1307,27 @@ async fn clip_shorten(app: AppHandle, id: String, start: f64, end: f64) -> Res<C
     .await
     .map_err(err)?
     .map_err(err)
+}
+
+#[cfg(test)]
+mod raccourcir_tests {
+    /// Audit du 2026-12-20 : index gardé tel quel (illisible au démarrage) : « Raccourcir » est refusé avant de
+    /// toucher au fichier.
+    #[test]
+    fn raccourcir_refuse_si_index_garde_tel_quel() {
+        let dir = std::env::temp_dir().join(format!("rewind-test-raccourcir-{}", super::library::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"pas une vraie video").unwrap();
+        let clip = super::Clip { id: "a".into(), path: file.to_string_lossy().to_string(), duration: 30.0, ..Default::default() };
+        super::library::hold_in_this_test(true);
+        let res = super::shorten_file(&clip, 1.0, 10.0, &|_| {});
+        super::library::hold_in_this_test(false);
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("prochain lancement"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"pas une vraie video", "fichier intact");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tauri::command]
@@ -1708,9 +1798,12 @@ fn cs2_info(state: State<AppState>) -> Cs2Info {
     Cs2Info { installs, configured, running: cs2_pid.is_some(), needs_restart, live, since_last }
 }
 
+/// Bouton « Réinstaller le lien » : nouvelle recherche des installations de CS2 (la liste est gardée en
+/// mémoire pour la page CS2, voir cs2::cs2_cfg_dirs), puis écriture du fichier de liaison.
 #[tauri::command(async)]
 fn cs2_install(state: State<AppState>) -> Vec<String> {
     let port = state.settings.lock().cs2.port;
+    cs2::refresh_cfg_dirs();
     cs2::install_config(port, &cs2::token())
 }
 
@@ -1841,41 +1934,71 @@ fn medal_import(app: AppHandle, state: State<AppState>, from: Option<String>) ->
         let _ = app.emit("edit-progress", Progress { op: "medal".into(), value: v });
     })
     .map_err(err)?;
+    // Sous le verrou, simple parcours (audit de performances du 2026-12-20 : avant, un FFprobe par clip copié
+    // en tenant la bibliothèque : 500 clips = 30 s à plusieurs minutes pendant lesquelles un clip au raccourci
+    // attendait) ; durées et miniatures des clips copiés ensuite, sans bloquer.
     {
         let mut lib = state.library.lock();
-        lib.scan(&folder);
+        lib.scan_with(&folder, false);
         lib.sort();
         let _ = lib.save();
     }
     let _ = app.emit("library-changed", ());
-    // Miniatures et durées des clips copiés, sans bloquer
+    // Copie : la bibliothèque n'est pas bloquée pendant le calcul des durées et miniatures
     let handle = app.clone();
-    std::thread::spawn(move || {
-        let state = handle.state::<AppState>();
-        // Copie : la bibliothèque n'est pas bloquée pendant le calcul des miniatures
-        let before = state.library.lock().clips.clone();
-        let mut copy = Library { clips: before.clone() };
-        if copy.fill_missing() {
-            let mut l = state.library.lock();
-            if l.merge_filled(&before, copy.clips) {
-                let _ = l.save();
-                drop(l);
-                let _ = handle.emit("library-changed", ());
-            }
-        }
+    library::fill_missing_later(Arc::clone(&state.library), move || {
+        let _ = handle.emit("library-changed", ());
     });
     Ok(res)
 }
 
 #[tauri::command(async)]
-fn refresh_library(state: State<AppState>) -> Vec<Clip> {
+fn refresh_library(app: AppHandle, state: State<AppState>) -> Vec<Clip> {
     let folder = PathBuf::from(&state.settings.lock().clip_folder);
-    let mut lib = state.library.lock();
-    lib.clips.retain(|c| std::path::Path::new(&c.path).is_file());
-    lib.scan(&folder);
-    lib.sort();
-    let _ = lib.save();
-    lib.clips.clone()
+    // Comme l'import Medal : simple parcours sous le verrou, durées et miniatures ensuite, hors verrou
+    let clips = {
+        let mut lib = state.library.lock();
+        lib.clips.retain(|c| std::path::Path::new(&c.path).is_file());
+        lib.scan_with(&folder, false);
+        lib.sort();
+        let _ = lib.save();
+        lib.clips.clone()
+    };
+    library::fill_missing_later(Arc::clone(&state.library), move || {
+        let _ = app.emit("library-changed", ());
+    });
+    clips
+}
+
+/// Dernière recherche de mise à jour en arrière-plan (40 s après le lancement, puis toutes les 4 h).
+/// Audit de performances du 2026-12-20 : la fenêtre principale n'existe plus au démarrage réduit, et elle
+/// est détruite à la fermeture ; une page créée APRÈS la recherche avait raté l'événement
+/// « update-available » et n'affichait pas le bouton « Mise à jour » avant la recherche suivante (4 h).
+static LAST_UPDATE: parking_lot::Mutex<Option<update::UpdateInfo>> = parking_lot::Mutex::new(None);
+
+/// La page relit la dernière recherche à son ouverture (voir LAST_UPDATE).
+#[tauri::command(async)]
+fn update_known() -> Option<update::UpdateInfo> {
+    LAST_UPDATE.lock().clone()
+}
+
+/// Derniers événements de CS2 (partie détectée, kills, clips auto), avec leur heure : relus par la page à
+/// son ouverture, comme si elle avait été ouverte pendant la partie. Même raison que LAST_UPDATE : au
+/// démarrage réduit, la page n'existe pas encore pendant la partie (audit de performances du 2026-12-20).
+static CS2_RECENT: parking_lot::Mutex<std::collections::VecDeque<(f64, cs2::Cs2Event)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+/// Comme le fil de la page CS2 (60 lignes au plus)
+const CS2_RECENT_MAX: usize = 60;
+
+#[derive(Serialize)]
+struct Cs2Recent {
+    /// Heure de l'événement, en millisecondes (comme Date.now())
+    at: f64,
+    event: cs2::Cs2Event,
+}
+
+#[tauri::command(async)]
+fn cs2_recent() -> Vec<Cs2Recent> {
+    CS2_RECENT.lock().iter().map(|(at, event)| Cs2Recent { at: at * 1000.0, event: event.clone() }).collect()
 }
 
 /// Fenêtre de mise à jour : ce qui a été trouvé au lancement.
@@ -1990,13 +2113,17 @@ fn quit_app(app: AppHandle) {
 // Démarrage
 // ---------------------------------------------------------------------------
 
-/// Affiche la fenêtre ; la recrée si elle a été fermée (l'interface est détruite à la fermeture
-/// pour libérer ~350 Mo de mémoire pendant que l'enregistrement continue).
 /// Démarrage terminé (fin de `setup`). Avant, une demande « ouvre ta fenêtre » (2e lancement arrivé
 /// pendant le démarrage) figeait Rewind : elle est maintenant gardée et servie à la fin du démarrage.
 static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SHOW_LATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Fenêtre principale en cours de création (voir `show_main`).
+static BUILDING_MAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Affiche la fenêtre ; la crée si elle n'existe pas : fermée (l'interface est détruite à la fermeture
+/// pour libérer ~350 Mo de mémoire pendant que l'enregistrement continue) ou jamais créée (démarrage
+/// réduit : audit de performances du 2026-12-20, voir `run`). La page se charge alors à l'ouverture et
+/// l'animation d'ouverture se joue à ce moment-là (une fois par lancement, `intro_claim`).
 fn show_main(app: &AppHandle) {
     if !READY.load(std::sync::atomic::Ordering::SeqCst) {
         // Noté d'abord, revérifié ensuite : jamais perdu si le démarrage se termine entre les deux
@@ -2007,14 +2134,31 @@ fn show_main(app: &AppHandle) {
     }
     let window = match app.get_webview_window("main") {
         Some(w) => Some(w),
-        None => app
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|w| w.label == "main")
-            .and_then(|cfg| tauri::WebviewWindowBuilder::from_config(app, cfg).ok())
-            .and_then(|b| b.build().map_err(|e| log::error!("fenêtre principale impossible à recréer : {e}")).ok()),
+        None => {
+            // Une seule création à la fois. Sur le fil principal, WebView2 traite d'autres messages pendant
+            // son démarrage, et la fenêtre n'est connue de Tauri qu'une fois créée : un « ouvre ta fenêtre »
+            // arrivé à ce moment-là (2e lancement, extension « une seule instance ») en créait une deuxième
+            // (même cause que le gel du démarrage de la 0.4.13). Plus fréquent depuis que la fenêtre n'existe
+            // pas au démarrage réduit (audit de performances du 2026-12-20) : la demande en cours l'affichera.
+            if BUILDING_MAIN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    BUILDING_MAIN.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _done = Done;
+            log::info!("fenêtre principale créée (première ouverture depuis le démarrage réduit, ou après une fermeture)");
+            app.config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .and_then(|cfg| tauri::WebviewWindowBuilder::from_config(app, cfg).ok())
+                .and_then(|b| b.build().map_err(|e| log::error!("fenêtre principale impossible à recréer : {e}")).ok())
+        }
     };
     if let Some(w) = window {
         // Windows 10 : une fenêtre sans bordure AVEC ombre reçoit un liseré blanc de 1 px (doc Tauri) ; ombre
@@ -2414,6 +2558,7 @@ fn admin_input_status() -> AdminInput {
     AdminInput {
         game_admin: inputs::game_needs_helper(),
         helper: inputs::HELPER_ON.load(std::sync::atomic::Ordering::Relaxed),
+        // Gardé en mémoire (admin.rs) : plus de `schtasks` lancé à chaque demande de la barre latérale
         enabled: admin::main_enabled(),
         rewind_admin: util::process_elevated(0) == Some(true),
     }
@@ -3141,8 +3286,20 @@ pub fn run() {
     };
     // --tray : démarrage de Windows ; relancé en administrateur par la tâche, le drapeau passe par un fichier
     let from_autostart = std::env::args().any(|a| a == "--tray") || admin::take_tray_flag();
-    #[allow(unused_mut)]
+    // Rewind reste réduit dans la zone de notification (démarrage de Windows ou « Démarrage réduit »)
+    let minimized = from_autostart || settings.start_minimized;
     let mut context = tauri::generate_context!();
+    // Démarrage réduit : la fenêtre principale n'est PAS créée (audit de performances du 2026-12-20). Avant,
+    // elle était créée cachée et toute l'interface tournait des heures pour rien (60 à 200 Mo, sondages,
+    // Medal, amis, moteur WebGL de l'intro qui attendait l'ouverture). `show_main` la construit à la première
+    // ouverture (icône, 2e lancement, « Plus tard » de la mise à jour), exactement comme après une fermeture.
+    // Démarrage normal : rien ne change, Tauri la crée cachée avant `setup` et la page se charge pendant la
+    // recherche de mise à jour.
+    if minimized {
+        for window in context.config_mut().app.windows.iter_mut().filter(|w| w.label == "main") {
+            window.create = false;
+        }
+    }
     // Tests (debug seulement) : se faire passer pour une version plus ancienne face au vrai canal GitHub
     #[cfg(debug_assertions)]
     if let Ok(v) = std::env::var("REWIND_TEST_CURRENT_VERSION") {
@@ -3175,7 +3332,11 @@ pub fn run() {
             }
             admin::repair_main_task();
             build_tray(&handle)?;
-            toast::create(&handle);
+            // Notification en jeu : fenêtre créée dès le démarrage seulement si l'option est active (pas de
+            // retard sur la première notification) ; sinon elle n'existe pas (voir toast::apply_setting)
+            if settings.notify_overlay {
+                toast::create(&handle);
+            }
             // Moteur d'entrées (Raw Input) : raccourcis toujours, touches à l'écran selon l'option
             let hk = handle.clone();
             inputs::on_hotkey(move |action| run_hotkey(&hk, action));
@@ -3220,7 +3381,7 @@ pub fn run() {
             // « Démarrage réduit » est actif ou si Windows l'a lancé. L'enregistrement démarre dans tous
             // les cas, sans attendre.
             {
-                let minimized = from_autostart || settings.start_minimized;
+                // `minimized` : calculé avant la création de l'appli (fenêtre principale pas créée, voir plus haut)
                 let h = handle.clone();
                 let check = settings.auto_update;
                 tauri::async_runtime::spawn(async move {
@@ -3291,6 +3452,8 @@ pub fn run() {
                                     if info.available.is_some() {
                                         log::info!("mise à jour disponible : {:?}", info.available);
                                     }
+                                    // Gardée pour une fenêtre créée plus tard (voir update_known)
+                                    *LAST_UPDATE.lock() = Some(info.clone());
                                     let _ = hu.emit("update-available", info.clone());
                                     if info.available.is_some() {
                                         propose_update_when_idle(hu.clone(), info);
@@ -3369,27 +3532,12 @@ pub fn run() {
             // Ménage des fichiers temporaires (3 min après le démarrage, puis toutes les 12 h)
             menage::start();
 
-            // Miniatures / durées des clips importés
-            let lib = Arc::clone(&library);
+            // Miniatures / durées des clips importés : sur une copie, hors verrou, par lots de 50, tous les clips
+            // à compléter (pas seulement les 400 plus récents), et un seul calcul à la fois avec un import
+            // Medal ou un changement de dossier lancé pendant ce temps (audit de performances du 2026-12-20)
             let h2 = handle.clone();
-            std::thread::spawn(move || {
-                let changed = {
-                    // copie pour ne pas bloquer la bibliothèque pendant le calcul
-                    let before = lib.lock().clips.clone();
-                    let mut copy = Library { clips: before.clone() };
-                    let mut changed = false;
-                    if copy.fill_missing() {
-                        let mut l = lib.lock();
-                        changed = l.merge_filled(&before, copy.clips);
-                        if changed {
-                            let _ = l.save();
-                        }
-                    }
-                    changed
-                };
-                if changed {
-                    let _ = h2.emit("library-changed", ());
-                }
+            library::fill_missing_later(Arc::clone(&library), move || {
+                let _ = h2.emit("library-changed", ());
             });
 
             // Counter-Strike 2
@@ -3398,27 +3546,25 @@ pub fn run() {
             let (set_tx, set_rx) = mpsc::channel::<settings::Cs2Settings>();
             *handle.state::<AppState>().cs2_tx.lock() = Some(set_tx);
             if settings.cs2.enabled {
-                let files = cs2::install_config(settings.cs2.port, &cs2::token());
-                log::info!("GSI CS2 installé dans {} dossier(s)", files.len());
+                // Hors du fil de l'interface (audit de performances du 2026-12-20) : la recherche des
+                // installations de CS2 touche le disque (bibliothèques Steam, parfois sur un lecteur lent ou
+                // réseau) et bloquait la fin du démarrage pendant que la veille de l'interface tournait déjà.
+                let port = settings.cs2.port;
+                let spawned = std::thread::Builder::new().name("cs2-liaison".into()).spawn(move || {
+                    let files = cs2::install_config(port, &cs2::token());
+                    log::info!("GSI CS2 installé dans {} dossier(s)", files.len());
+                });
+                if let Err(e) = spawned {
+                    log::warn!("GSI CS2 : vérification du fichier de liaison impossible au démarrage ({e})");
+                }
             }
             let detector = cs2::Cs2::new(settings.cs2.effective(), cs2::token(), clip_tx, ev_tx);
             *handle.state::<AppState>().cs2_live.lock() = Some(Arc::clone(&detector.live));
-            // Diagnostic : on garde le dernier message reçu de CS2 dans un fichier
-            let live = Arc::clone(&detector.live);
-            std::thread::spawn(move || {
-                let mut last = 0u64;
-                loop {
-                    std::thread::sleep(Duration::from_secs(5));
-                    let (n, raw) = {
-                        let l = live.lock();
-                        (l.messages, l.last_raw.clone())
-                    };
-                    if n != last && !raw.is_empty() {
-                        last = n;
-                        let _ = std::fs::write(util::data_dir().join("cs2-dernier-message.json"), raw);
-                    }
-                }
-            });
+            // Plus de copie du dernier message de CS2 dans cs2-dernier-message.json toutes les 5 s (audit de
+            // performances du 2026-12-20) : rien ne la relisait, et le journal cs2-journal garde déjà chaque
+            // message (le dernier reçu = sa dernière ligne). Le fichier laissé par une version précédente est
+            // retiré pour ne pas tromper un diagnostic (il resterait figé à sa dernière date).
+            let _ = std::fs::remove_file(util::data_dir().join("cs2-dernier-message.json"));
             cs2::serve(settings.cs2.port, detector, set_rx);
             let h3 = handle.clone();
             std::thread::spawn(move || {
@@ -3433,6 +3579,14 @@ pub fn run() {
                         }
                         add_hold_marker(&h3, m.time, &m.kind, &label);
                         remember_kill(m.time, &m.kind, &label);
+                    }
+                    // Gardé pour une fenêtre créée plus tard (voir cs2_recent)
+                    {
+                        let mut recent = CS2_RECENT.lock();
+                        if recent.len() >= CS2_RECENT_MAX {
+                            recent.pop_front();
+                        }
+                        recent.push_back((util::now(), ev.clone()));
                     }
                     let _ = h3.emit("cs2-event", ev);
                 }
@@ -3457,15 +3611,18 @@ pub fn run() {
                             continue;
                         }
                         log::info!("clip auto « {} » remplace un clip moins complet", clip.title);
-                        if let Some(c) = save_clip_blocking(&h4, clip.start, clip.end, Some(format!("CS2 {}", clip.title)), Some("Counter-Strike 2".into()), "auto", clip.markers) {
-                            let _ = h4.state::<AppState>().library.lock().remove(&old.3);
+                        if let Some(c) = save_clip_blocking(&h4, clip.start, clip.end, Some(format!("CS2 {}", clip.title)), Some("Counter-Strike 2".into()), "auto", clip.markers, false) {
+                            // Le moins complet part à la Corbeille, sinon les deux restent. Corbeille hors du verrou
+                            // de la bibliothèque (audit du 2026-12-20) : une question de Windows (cas rare) ne bloque
+                            // plus l'ajout ni l'annonce des clips suivants
+                            let _ = library::delete_clips(&h4.state::<AppState>().library, std::slice::from_ref(&old.3));
                             let _ = h4.emit("library-changed", ());
                             recent[pos] = (clip.start, clip.end, kills, c.id);
                         }
                         continue;
                     }
                     log::info!("clip auto CS2 : {}", clip.title);
-                    if let Some(c) = save_clip_blocking(&h4, clip.start, clip.end, Some(format!("CS2 {}", clip.title)), Some("Counter-Strike 2".into()), "auto", clip.markers) {
+                    if let Some(c) = save_clip_blocking(&h4, clip.start, clip.end, Some(format!("CS2 {}", clip.title)), Some("Counter-Strike 2".into()), "auto", clip.markers, false) {
                         recent.push((clip.start, clip.end, kills, c.id));
                         if recent.len() > 12 {
                             recent.remove(0);
@@ -3577,15 +3734,21 @@ pub fn run() {
             quit_app,
             pending_update,
             update_later,
+            update_known,
+            cs2_recent,
         ])
         .build(context)
         .expect("Rewind n'a pas pu démarrer")
-        .run(|app, event| {
-            // Plus de fenêtre ouverte : on reste en arrière-plan si « Fermer = réduire » est actif.
-            // Un vrai « Quitter » (menu de l'icône) passe un code et n'est pas bloqué.
-            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event
-                && app.state::<AppState>().settings.lock().close_to_tray
-            {
+        .run(|_app, event| {
+            // Plus aucune fenêtre ouverte : Rewind reste en arrière-plan, dans la zone de notification.
+            // Un vrai « Quitter » (menu de l'icône, mise à jour) passe un code et n'est jamais bloqué.
+            // Audit de performances du 2026-12-20 : la fenêtre principale n'existe plus au démarrage réduit, ni
+            // la notification en jeu quand son option est coupée ; fermer la petite fenêtre de mise à jour
+            // (« Plus tard ») ou la fenêtre principale peut donc maintenant vider la liste des fenêtres. Jusqu'à
+            // la 0.4.20, la fenêtre de la notification en jeu (créée à chaque démarrage, jamais fermée) rendait
+            // ce cas impossible : Rewind ne se fermait jamais tout seul, même avec « Fermer = réduire » coupé.
+            // On garde exactement ce comportement (sinon « Plus tard » pouvait fermer Rewind et son enregistrement).
+            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
                 api.prevent_exit();
             }
         });

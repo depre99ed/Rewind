@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, logFront, type Clip, type Settings, type Status, type Cs2Event, type Moment, type UpdateInfo } from "./api";
@@ -27,8 +28,13 @@ class AppState {
   introPhase = $state<"" | "flying" | "landed">("");
   /** Incrémenté pour jouer l'arrivée de la barre latérale (lentille qui descend + reflet), ≈ 1 s. */
   navArrive = $state(0);
-  /** Jeux lancés en administrateur (relu toutes les 5 s par la barre de gauche) */
+  /** Jeux lancés en administrateur (relu toutes les 5 s par la barre de gauche, fenêtre au premier plan) */
   adminInput = $state<import("./api").AdminInput | null>(null);
+  /** Menus ouverts qui montrent les niveaux sonores (menu « … » de la barre de gauche) : voir showLevels(). */
+  levelMeters = $state(0);
+  /** Niveaux sonores à l'écran : menu « … » ouvert, ou Réglages › Audio. Ailleurs, leur changement (presque
+   *  à chaque lecture) ne compte pas pour remplacer l'état du moteur (audit de performances du 2026-12-20). */
+  levelsShown = $derived(this.levelMeters > 0 || (this.view === "settings" && this.settingsSection === "audio"));
   openClip = $state<Clip | null>(null);
   /** Liste parcourue par « Clip suivant / précédent » : les clips affichés (filtre, collection, jeu, tri)
    *  au moment où le clip a été ouvert depuis la bibliothèque. null = tous les clips. */
@@ -48,6 +54,17 @@ class AppState {
     this.applyLook();
     this.clips = await api.clips();
     this.poll();
+    // État du moteur relu tout de suite (audit de performances du 2026-12-20) quand la fenêtre revient à
+    // l'écran sans prendre le focus (rouverte depuis la barre des tâches…), et quand des niveaux sonores
+    // apparaissent (sinon un ancien niveau resterait affiché jusqu'au tour suivant). Focus : voir plus bas.
+    $effect.root(() => {
+      $effect(() => {
+        if (activity.visible) untrack(() => this.pollNow());
+      });
+      $effect(() => {
+        if (this.levelsShown) untrack(() => this.pollNow());
+      });
+    });
     await listen<Clip>("clip-saved", (e) => {
       this.clipping = false;
       this.clips = [e.payload, ...this.clips.filter((c) => c.id !== e.payload.id)];
@@ -79,6 +96,19 @@ class AppState {
     });
     await listen<Cs2Event>("cs2-event", (e) => this.onCs2(e.payload));
     await listen<UpdateInfo>("update-available", (e) => (this.update = e.payload));
+    // Rattrapage à l'ouverture (audit de performances du 2026-12-20) : au démarrage réduit, la fenêtre
+    // n'existe pas pendant la partie ni lors de la recherche de mise à jour ; Rust garde ces informations.
+    api.updateKnown().then((u) => { if (u && !this.update) this.update = u; }).catch(() => {});
+    api.cs2Recent().then(async (list) => {
+      if (this.cs2Feed.length || !list?.length) return; // un événement en direct est déjà arrivé entre-temps : on le garde
+      for (const r of list) this.onCs2(r.event, r.at);
+      // Le point « Partie en cours » ne vient que du rattrapage : on le garde seulement si CS2 parle encore
+      // à Rewind (même règle que la page CS2 : un message il y a moins de 45 s), pas pour une partie finie
+      const map = this.cs2Map;
+      if (!map) return;
+      const info = await api.cs2Info().catch(() => null);
+      if (info && !(info.since_last >= 0 && info.since_last < 45) && this.cs2Map === map) this.cs2Map = null;
+    }).catch(() => {});
     // Pause automatique : retour au jeu, fenêtre réduite ou cachée (jamais de reprise toute seule)
     await listen("game-front", () => this.pauseMedia());
     document.addEventListener("visibilitychange", () => {
@@ -107,10 +137,11 @@ class AppState {
     window.dispatchEvent(new CustomEvent("rewind-pause"));
   }
 
-  private onCs2(ev: Cs2Event) {
+  /** `at` : heure de l'événement en ms (maintenant, ou plus tôt pour le rattrapage à l'ouverture). */
+  private onCs2(ev: Cs2Event, at = Date.now()) {
     if ("Connected" in ev) {
       this.cs2Map = ev.Connected;
-      this.pushFeed(t("Partie détectée : {map} ({mode})", { map: ev.Connected.map, mode: ev.Connected.mode || t("mode inconnu") }), "info");
+      this.pushFeed(t("Partie détectée : {map} ({mode})", { map: ev.Connected.map, mode: ev.Connected.mode || t("mode inconnu") }), "info", at);
     } else if ("Moment" in ev) {
       const m: Moment = ev.Moment;
       const labels: Record<string, string> = {
@@ -119,18 +150,21 @@ class AppState {
       };
       const multi = m.multi ? ` · ${m.multi.toUpperCase()}` : "";
       const weapon = m.weapon ? ` · ${m.weapon.toUpperCase()}` : "";
-      this.pushFeed(`${labels[m.kind] ?? m.kind}${multi}${weapon}`, m.kind);
+      this.pushFeed(`${labels[m.kind] ?? m.kind}${multi}${weapon}`, m.kind, at);
     } else if ("Clip" in ev) {
-      this.pushFeed(`${t("Clip automatique")} : ${ev.Clip.title}`, "clip");
+      this.pushFeed(`${t("Clip automatique")} : ${ev.Clip.title}`, "clip", at);
     }
   }
 
-  private pushFeed(text: string, kind: string) {
-    this.cs2Feed = [{ at: Date.now(), text, kind }, ...this.cs2Feed].slice(0, 60);
+  private pushFeed(text: string, kind: string, at = Date.now()) {
+    this.cs2Feed = [{ at, text, kind }, ...this.cs2Feed].slice(0, 60);
   }
 
-  // État du moteur : 400 ms au premier plan (inchangé), 1 s derrière le jeu, 5 s réduite ou masquée.
-  // Un état identique au précédent ne remplace pas l'objet (rien ne se recalcule dans l'interface).
+  // État du moteur : 400 ms au premier plan (inchangé), 2 s à l'écran sans le focus (2e écran, derrière le
+  // jeu), 5 s réduite ou cachée (audit de performances du 2026-12-20 : « réduite » n'était jamais détecté,
+  // derrière le jeu c'était chaque seconde). Un état identique au précédent ne remplace pas l'objet (rien ne
+  // se recalcule dans l'interface). Les niveaux sonores changent à presque chaque lecture : ils ne comptent
+  // dans la comparaison que s'ils sont affichés (levelsShown), sinon l'état était remplacé à chaque fois.
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private polling = false;
   private lastStatus = "";
@@ -139,22 +173,33 @@ class AppState {
     this.polling = true;
     try {
       const s = await api.status();
-      const json = JSON.stringify(s);
+      const json = JSON.stringify(this.levelsShown || !s ? s : { ...s, audio: s.audio?.map((a) => ({ ...a, level: 0 })) });
       if (json !== this.lastStatus) {
         this.lastStatus = json;
         this.status = s;
       }
     } catch {}
     this.polling = false;
-    const delay = !activity.visible ? 5000 : activity.focused ? 400 : 1000;
+    const delay = !activity.visible ? 5000 : activity.focused ? 400 : 2000;
     this.pollTimer = setTimeout(() => this.poll(), delay);
   }
   /** Relit l'état tout de suite (retour au premier plan) au lieu d'attendre le prochain tour. */
   private pollNow() {
     if (!this.polling) this.poll();
   }
+  /** Un menu affiche les niveaux sonores : à appeler dans un $effect, qui rend la fonction renvoyée (fermeture). */
+  showLevels() {
+    untrack(() => this.levelMeters++);
+    return () => {
+      untrack(() => this.levelMeters--);
+    };
+  }
 
   toast(kind: Toast["kind"], title: string, text?: string, clip?: Clip) {
+    // Réussite (« Clip enregistré »…) fenêtre réduite ou cachée : personne ne la verrait (elle part au bout de
+    // 4 s) et chaque notification calcule son verre (audit de performances du 2026-12-20). Les erreurs et les
+    // infos restent ; fenêtre seulement sans le focus (2e écran) : montrée comme avant.
+    if (kind === "ok" && !activity.visible) return;
     const id = ++this.toastId;
     if (kind === "err") logFront("warn", `message d'erreur affiché : ${title}${text ? " — " + text : ""}`);
     this.toasts =[...this.toasts, { id, kind, title, text, clip }].slice(-4);

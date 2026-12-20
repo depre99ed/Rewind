@@ -8,6 +8,7 @@
   import { AsciiIntro, TL, TYPE_TIMES, glitchAt, introLayout } from "$lib/intro/ascii-intro";
   import { api, logFront } from "$lib/api";
   import { app } from "$lib/state.svelte";
+  import { activity } from "$lib/activity.svelte";
 
   let { ondone }: { ondone: () => void } = $props();
 
@@ -150,7 +151,14 @@
     cursor = t >= TL.typeStart - 0.3 && t < TL.dissolve && (t < typingEnd + 0.1 ? true : g > 0 ? rnd(k * 5.3) < 0.5 : blinkOn);
   }
 
-  /** Attend que la fenêtre soit vraiment à l'écran (Rewind peut démarrer caché dans la zone de notification). */
+  /** Attend que la fenêtre soit vraiment à l'écran (Rewind peut démarrer caché dans la zone de notification).
+   *  Audit de performances du 2026-12-20 : avant, la fenêtre était interrogée toutes les 0,3 s puis toutes les
+   *  secondes, indéfiniment. Maintenant on attend un signe : focus, page affichée, ou fenêtre rouverte ou
+   *  réaffichée (vue par activity.svelte.ts, même sans focus), avec une vérification de secours toutes les 5 s. */
+  let wakeShown: (() => void) | null = null;
+  $effect(() => {
+    if (activity.visible) wakeShown?.();
+  });
   async function waitShown(alive: () => boolean) {
     if (mock) return;
     const win = getCurrentWindow();
@@ -158,23 +166,25 @@
       if (document.hidden) return false;
       if (document.hasFocus()) return true;
       try {
-        return await win.isVisible();
+        // Réduite, personne ne la verrait : l'intro attend que la fenêtre soit rouverte
+        const [onScreen, minimized] = await Promise.all([win.isVisible(), win.isMinimized()]);
+        return onScreen !== false && minimized !== true;
       } catch {
         return true;
       }
     };
-    const since = performance.now();
     while (alive()) {
       if (await shown()) return;
       await new Promise<void>((resolve) => {
         const done = () => {
           clearTimeout(timer);
+          wakeShown = null;
           document.removeEventListener("visibilitychange", done);
           window.removeEventListener("focus", done);
           resolve();
         };
-        const wait = document.hidden ? 60_000 : performance.now() - since < 15_000 ? 300 : 1000;
-        const timer = setTimeout(done, wait);
+        const timer = setTimeout(done, document.hidden ? 60_000 : 5000);
+        wakeShown = done;
         document.addEventListener("visibilitychange", done);
         window.addEventListener("focus", done);
       });
@@ -190,6 +200,11 @@
       try {
         await document.fonts.load('600 16px "Geist Mono Variable"').catch(() => {});
         if (!alive) return;
+        // La fenêtre d'abord, le moteur ensuite (contexte WebGL, atlas des caractères) : quand Rewind démarre
+        // caché, il ne reste plus en mémoire des heures en attendant l'ouverture (audit de performances du
+        // 2026-12-20). Fenêtre déjà à l'écran (cas courant) : rien ne change. Aperçu navigateur : pas d'attente.
+        await waitShown(() => alive);
+        if (!alive || finished || leaving) return; // passée (clic, touche) pendant l'attente
         engine = AsciiIntro.create(canvas, { onFrame, onDone: () => !leaving && finish() }, { capture: freeze });
         if (!engine) {
           logFront("warn", "animation d'ouverture passée : WebGL 2 indisponible");
@@ -208,7 +223,6 @@
           };
           return;
         }
-        await waitShown(() => alive);
         // Sons prêts avant le départ (une fois la fenêtre à l'écran)
         await Promise.race([prepareSound(), new Promise((r) => setTimeout(r, 600))]);
         // Laisse d'abord l'appli se dessiner dessous (fond noir), pour que l'intro parte sans à-coup
@@ -232,6 +246,7 @@
     window.addEventListener("keydown", onKey);
     return () => {
       alive = false;
+      wakeShown?.(); // attente de la fenêtre en cours : elle s'arrête tout de suite
       clearTimeout(watchdog);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKey);

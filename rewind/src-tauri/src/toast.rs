@@ -42,7 +42,8 @@ fn hwnd(w: &tauri::WebviewWindow) -> Option<*mut std::ffi::c_void> {
     w.hwnd().ok().map(|h| h.0 as *mut std::ffi::c_void)
 }
 
-/// Crée la fenêtre (cachée) au démarrage.
+/// Crée la fenêtre (cachée) : au démarrage si l'option « Notification en jeu » est active, sinon quand
+/// elle s'active (`apply_setting`).
 pub fn create(app: &AppHandle) {
     if app.get_webview_window("toast").is_some() {
         return;
@@ -73,6 +74,55 @@ pub fn create(app: &AppHandle) {
             }
         }
         Err(e) => log::warn!("notification en jeu indisponible : {e}"),
+    }
+}
+
+/// Option « Notification en jeu » changée dans les Réglages (audit de performances du 2026-12-20) : la
+/// fenêtre n'existe que si l'option est active. Avant, elle était créée au démarrage même coupée : une
+/// WebView transparente, donc un processus de rendu de plus, pour rien. Créée quand l'option s'active,
+/// détruite quand elle se coupe. Le réglage est relu sous le verrou : deux enregistrements rapprochés
+/// finissent toujours sur le dernier état choisi. Appelé depuis `save_settings` (jamais depuis le fil
+/// principal : on y attend la destruction de la fenêtre).
+pub fn apply_setting(app: &AppHandle) {
+    static SWITCH: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    // Destruction demandée mais pas encore faite par le fil principal (attente plafonnée dépassée)
+    static DESTROYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let _one_at_a_time = SWITCH.lock();
+    let gone = |max: std::time::Duration| {
+        let until = std::time::Instant::now() + max;
+        while app.get_webview_window("toast").is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        app.get_webview_window("toast").is_none()
+    };
+    let on = app.state::<crate::AppState>().settings.lock().notify_overlay;
+    if on {
+        // Coupée puis réactivée vite alors que le fil principal n'a pas encore détruit l'ancienne fenêtre
+        // (relecture du 2026-12-20) : sans cette attente, on la trouvait encore, rien n'était recréé, puis
+        // elle disparaissait, et plus de notification en jeu jusqu'au redémarrage.
+        if DESTROYING.load(std::sync::atomic::Ordering::SeqCst) && gone(std::time::Duration::from_secs(10)) {
+            DESTROYING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if app.get_webview_window("toast").is_none() {
+            log::info!("notification en jeu activée : fenêtre créée");
+            create(app);
+        } else if DESTROYING.load(std::sync::atomic::Ordering::SeqCst) {
+            log::warn!("notification en jeu : l'ancienne fenêtre n'est toujours pas fermée, nouvel essai au prochain réglage");
+        }
+    } else if let Some(w) = app.get_webview_window("toast") {
+        // `show` ne fait plus rien (option coupée) ; un masquage encore en attente ne trouve plus la fenêtre
+        let destroyed = w.destroy();
+        drop(w);
+        match destroyed {
+            Ok(()) => {
+                // La destruction se fait plus tard sur le fil principal : on l'attend (2 s au plus) ; si elle
+                // n'est pas encore faite, une réactivation l'attendra (DESTROYING)
+                let done = gone(std::time::Duration::from_secs(2));
+                DESTROYING.store(!done, std::sync::atomic::Ordering::SeqCst);
+                log::info!("notification en jeu coupée : fenêtre fermée");
+            }
+            Err(e) => log::warn!("notification en jeu : fermeture impossible ({e})"),
+        }
     }
 }
 

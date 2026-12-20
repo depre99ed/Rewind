@@ -6,13 +6,22 @@
   import { activity } from "$lib/activity.svelte";
   import { api, type Cs2Info, type Cs2Rules, type Settings } from "$lib/api";
 
+  // État du lien avec CS2 (installé, partie en cours…) : relu toutes les 2 s fenêtre au premier plan, toutes
+  // les 10 s si elle est seulement visible (par exemple sur un 2e écran pendant la partie), jamais réduite ou
+  // cachée (audit de performances du 2026-12-20 : avant, toutes les 2 s même derrière le jeu ou réduite).
+  // Relu aussitôt au retour du focus, et une fois à l'ouverture de la page dans tous les cas (sinon « CS2
+  // introuvable » à tort). Le fil « En direct » ne dépend pas de cette lecture : il arrive par événements.
   let info = $state<Cs2Info | null>(null);
+  let opened = false;
   $effect(() => {
-    if (!activity.visible) return; // fenêtre réduite : relu dès le retour
+    const on = activity.active;
+    const seen = activity.visible;
     const load = async () => { try { info = await api.cs2Info(); } catch {} };
-    load();
-    const t = setInterval(load, 2000);
-    return () => clearInterval(t);
+    if (on || !opened) load();
+    opened = true;
+    if (!seen) return;
+    const id = setInterval(load, on ? 2000 : 10000);
+    return () => clearInterval(id);
   });
   const modeNames: Record<string, string> = {
     competitive: "compétitif", casual: "occasionnel", deathmatch: "deathmatch", scrimcomp2v2: "wingman",

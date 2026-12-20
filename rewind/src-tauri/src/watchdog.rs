@@ -1,6 +1,12 @@
 //! Veille de l'interface : si la fenêtre ne répond plus pendant 10 s, on le note dans le journal
 //! (avec l'état des verrous du moteur) et on écrit une petite image mémoire (`gel-*.dmp`, quelques Mo)
 //! qui montre où chaque fil attend. C'est ce qui a permis de trouver le gel du 2026-11-13.
+//!
+//! Ce qui est surveillé : le fil principal (boucle d'événements de Windows, `run_on_main_thread`), pas
+//! la page. Il tourne et répond même quand aucune fenêtre n'existe (démarrage réduit depuis l'audit de
+//! performances du 2026-12-20, fenêtre fermée, notification en jeu coupée : il reste l'icône de la zone
+//! de notification et les fenêtres invisibles de Tauri). L'absence de fenêtre n'est donc jamais prise
+//! pour un gel. Seule la création d'une fenêtre (démarrage de WebView2) occupe ce fil un court moment.
 
 use crate::{AppState, util};
 use std::{

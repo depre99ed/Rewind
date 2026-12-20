@@ -7,7 +7,8 @@
 //!   3. `X:\Medal`, `X:\Videos\Medal`, `X:\Clips\Medal` sur chaque disque ;
 //!   4. les dossiers choisis à la main dans les Réglages (`medal-dossiers.json`).
 //!   Un chemin de la base qui cite un ancien compte Windows est ramené au compte actuel.
-//!   Les bases sont seulement LUES (jamais modifiées), octet par octet, sans moteur SQLite.
+//!   Les bases sont seulement LUES (jamais modifiées), octet par octet, sans moteur SQLite. Ce qui en est
+//!   tiré reste en mémoire tant que les fichiers (taille, date, base et journal) ne changent pas.
 //! - Clips : `<dossier>\Clips\<jeu>\*.mp4` (ou les vidéos du dossier choisi à la main). Jeu = sous-dossier ;
 //!   date exacte = fin du nom (`MedalTVCounterStrike220261012020926704` = 2026-10-12 02:09:26.704).
 //! - Import = COPIE vers le dossier des clips de Rewind, nommée comme un clip Rewind, datée comme l'original.
@@ -79,39 +80,141 @@ fn remember_folder(folder: &Path) {
     }
 }
 
-/// Bases de Medal (fichier + journal `-wal` devant : les valeurs récentes sont trouvées en premier),
-/// de la plus récente à la plus ancienne.
-fn databases(folders: &[PathBuf]) -> Vec<Vec<u8>> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+/// Dossiers où chercher les bases de Medal : celui d'AppData d'abord, puis `<dossier>\Databases`.
+fn database_dirs(folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = folders.iter().map(|f| f.join("Databases")).collect();
     if let Some(app) = std::env::var_os("APPDATA") {
         dirs.insert(0, PathBuf::from(app).join("Medal"));
     }
+    dirs
+}
+
+/// Journal `-wal` d'une base (les changements récents de Medal).
+fn wal_of(p: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", p.display()))
+}
+
+/// Taille et date d'un fichier (None : absent ou illisible).
+type Stamp = Option<(u64, std::time::SystemTime)>;
+
+fn stamp(p: &Path) -> Stamp {
+    let m = p.metadata().ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Fichiers de base de Medal avec la taille et la date de la base et de son journal, de la plus récente à
+/// la plus ancienne (date du fichier ou de son journal).
+fn database_files(dirs: &[PathBuf]) -> Vec<(PathBuf, Stamp, Stamp)> {
+    let mut files: Vec<(std::time::SystemTime, (PathBuf, Stamp, Stamp))> = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if name.starts_with("medal") && name.ends_with(".db") {
                 let p = e.path();
                 // Date = la plus récente du fichier et de son journal
-                let wal = PathBuf::from(format!("{}-wal", p.display()));
-                let t = [&p, &wal].iter().filter_map(|f| f.metadata().and_then(|m| m.modified()).ok()).max();
+                let (db, wal) = (stamp(&p), stamp(&wal_of(&p)));
+                let t = [db, wal].into_iter().flatten().map(|s| s.1).max();
                 if let Some(t) = t {
-                    files.push((t, p));
+                    files.push((t, (p, db, wal)));
                 }
             }
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.dedup_by(|a, b| a.1 == b.1);
-    files
-        .into_iter()
-        .filter_map(|(_, p)| {
-            let mut b = std::fs::read(PathBuf::from(format!("{}-wal", p.display()))).unwrap_or_default();
-            b.extend(std::fs::read(&p).ok()?);
+    files.dedup_by(|a, b| a.1.0 == b.1.0);
+    files.into_iter().map(|(_, f)| f).collect()
+}
+
+/// Bases de Medal (fichier + journal `-wal` devant : les valeurs récentes sont trouvées en premier), dans
+/// l'ordre de `database_files`. Renvoie aussi false si un fichier présent n'a pas pu être lu.
+fn read_databases(files: &[(PathBuf, Stamp, Stamp)]) -> (Vec<Vec<u8>>, bool) {
+    let mut complete = true;
+    let dbs = files
+        .iter()
+        .filter_map(|(p, _, _)| {
+            let mut b = match std::fs::read(wal_of(p)) {
+                Ok(b) => b,
+                Err(e) => {
+                    complete &= e.kind() == std::io::ErrorKind::NotFound;
+                    Vec::new()
+                }
+            };
+            match std::fs::read(p) {
+                Ok(db) => b.extend(db),
+                Err(_) => {
+                    complete = false;
+                    return None;
+                }
+            }
             Some(b)
         })
-        .collect()
+        .collect();
+    (dbs, complete)
+}
+
+/// Ce que Rewind lit dans les bases de Medal : les dossiers de clips notés (valeurs brutes, dans l'ordre
+/// des bases) et les réglages (la base la plus récente qui en contient).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DbFacts {
+    clip_folders: Vec<String>,
+    hotkey: Option<String>,
+    clip_seconds: Option<u32>,
+    fps: Option<u32>,
+    bitrate: Option<u32>,
+    resolution: Option<u32>,
+}
+
+fn analyze(dbs: &[Vec<u8>]) -> DbFacts {
+    let mut f = DbFacts { clip_folders: dbs.iter().flat_map(|b| values_after(b, b"ClipFolder")).collect(), ..Default::default() };
+    // Réglages : la base la plus récente qui en contient
+    for b in dbs {
+        let (hk, secs) = medal_hotkey(b);
+        f.hotkey = f.hotkey.take().or(hk);
+        f.clip_seconds = f.clip_seconds.or(secs.filter(|s| (5..=600).contains(s)));
+        f.fps = f.fps.or(value_after(b, b"TargetFPS").and_then(|v| v.parse().ok()).filter(|v| (10..=240).contains(v)));
+        f.bitrate = f.bitrate.or(value_after(b, b"Bitrate").and_then(|v| v.parse().ok()).filter(|v| (1..=200).contains(v)));
+        // « Resolution » apparaît aussi ailleurs : on garde l'occurrence suivie de « height »
+        let mut from = 0;
+        while f.resolution.is_none()
+            && let Some(p) = find(b, b"Resolution", from)
+        {
+            if let Some((v, _)) = find(b, b"height", p).filter(|q| q - p < 40).and_then(|q| token(b, q + 6))
+                && let Ok(h) = v.parse::<u32>()
+                && (360..=4320).contains(&h)
+            {
+                f.resolution = Some(h);
+            }
+            from = p + 1;
+        }
+        if f.hotkey.is_some() && f.fps.is_some() && f.resolution.is_some() {
+            break;
+        }
+    }
+    f
+}
+
+/// Dernière analyse des bases et l'identité des fichiers lus (chemin, taille et date de chaque base et de
+/// son journal).
+static FACTS: parking_lot::Mutex<Option<(Vec<(PathBuf, Stamp, Stamp)>, DbFacts)>> = parking_lot::Mutex::new(None);
+
+/// Analyse des bases de Medal, gardée en mémoire tant que leurs fichiers n'ont pas changé (audit de
+/// performances du 2026-12-20 : chaque détection relisait en entier chaque base et son journal, plusieurs
+/// Mo, puis les parcourait octet par octet). Un fichier modifié, ajouté ou retiré, et tout est relu.
+fn db_facts(dirs: &[PathBuf]) -> DbFacts {
+    let files = database_files(dirs);
+    if let Some((seen, facts)) = FACTS.lock().as_ref()
+        && *seen == files
+    {
+        return facts.clone();
+    }
+    let (dbs, complete) = read_databases(&files);
+    let facts = analyze(&dbs);
+    // Un fichier illisible (verrouillé un instant…) : réessayé à la prochaine détection
+    if complete {
+        *FACTS.lock() = Some((files, facts.clone()));
+    }
+    facts
 }
 
 /// Valeurs encodées par Medal : chaîne courte = octet (longueur × 16 + 7 ou 8) puis texte ; longue =
@@ -281,8 +384,8 @@ fn clip_files(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Tous les dossiers Medal possibles sur ce PC (existants, sans doublon), et les bases lues.
-fn medal_folders() -> (Vec<PathBuf>, Vec<Vec<u8>>) {
+/// Tous les dossiers Medal possibles sur ce PC (existants, sans doublon), et ce que disent les bases.
+fn medal_folders() -> (Vec<PathBuf>, DbFacts) {
     let mut cand: Vec<PathBuf> = Vec::new();
     for v in [shell_videos(), Some(util::videos_dir())].into_iter().flatten() {
         cand.push(v.join("Medal"));
@@ -293,12 +396,10 @@ fn medal_folders() -> (Vec<PathBuf>, Vec<Vec<u8>>) {
         }
     }
     // Bases : celle d'AppData, puis celles rangées dans les dossiers déjà connus
-    let dbs = databases(&cand.iter().filter(|p| p.is_dir()).cloned().collect::<Vec<_>>());
+    let facts = db_facts(&database_dirs(&cand.iter().filter(|p| p.is_dir()).cloned().collect::<Vec<_>>()));
     let mut from_db = Vec::new();
-    for b in &dbs {
-        for v in values_after(b, b"ClipFolder") {
-            from_db.extend(fix_path(&v));
-        }
+    for v in &facts.clip_folders {
+        from_db.extend(fix_path(v));
     }
     let manual: Vec<PathBuf> = read_list(&extra_file()).into_iter().map(PathBuf::from).collect();
     let mut seen = HashSet::new();
@@ -309,7 +410,7 @@ fn medal_folders() -> (Vec<PathBuf>, Vec<Vec<u8>>) {
         .filter(|p| p.is_dir())
         .filter(|p| seen.insert(p.to_string_lossy().to_lowercase().trim_end_matches('\\').to_string()))
         .collect();
-    (folders, dbs)
+    (folders, facts)
 }
 
 /// Clips trouvés dans tous les dossiers (un même nom de fichier n'est compté qu'une fois).
@@ -349,34 +450,18 @@ fn summary(files: &[PathBuf], used: Vec<String>) -> MedalInfo {
 }
 
 pub fn detect() -> MedalInfo {
-    let (folders, dbs) = medal_folders();
+    let (folders, facts) = medal_folders();
     let (files, used) = all_clips(&folders);
-    let mut info = summary(&files, used);
-    // Réglages : la base la plus récente qui en contient
-    for b in &dbs {
-        let (hk, secs) = medal_hotkey(b);
-        info.hotkey = info.hotkey.take().or(hk);
-        info.clip_seconds = info.clip_seconds.or(secs.filter(|s| (5..=600).contains(s)));
-        info.fps = info.fps.or(value_after(b, b"TargetFPS").and_then(|v| v.parse().ok()).filter(|v| (10..=240).contains(v)));
-        info.bitrate = info.bitrate.or(value_after(b, b"Bitrate").and_then(|v| v.parse().ok()).filter(|v| (1..=200).contains(v)));
-        // « Resolution » apparaît aussi ailleurs : on garde l'occurrence suivie de « height »
-        let mut from = 0;
-        while info.resolution.is_none()
-            && let Some(p) = find(b, b"Resolution", from)
-        {
-            if let Some((v, _)) = find(b, b"height", p).filter(|q| q - p < 40).and_then(|q| token(b, q + 6))
-                && let Ok(h) = v.parse::<u32>()
-                && (360..=4320).contains(&h)
-            {
-                info.resolution = Some(h);
-            }
-            from = p + 1;
-        }
-        if info.hotkey.is_some() && info.fps.is_some() && info.resolution.is_some() {
-            break;
-        }
+    let info = summary(&files, used);
+    // Réglages : la base la plus récente qui en contient (lus avec les dossiers, voir `analyze`)
+    MedalInfo {
+        hotkey: facts.hotkey,
+        clip_seconds: facts.clip_seconds,
+        fps: facts.fps,
+        resolution: facts.resolution,
+        bitrate: facts.bitrate,
+        ..info
     }
-    info
 }
 
 /// Un dossier choisi à la main (Medal ou n'importe quel dossier de vidéos).
@@ -502,6 +587,39 @@ mod tests {
         let q = find(&b, b"height", p).unwrap();
         assert_eq!(token(&b, q + 6).map(|t| t.0).as_deref(), Some("1080"));
         assert_eq!(clip_key("C:\\Medal\\Clips\\CS2\\MedalTVA.mp4"), "medaltva.mp4");
+    }
+
+    /// Audit de performances du 2026-12-20 : l'analyse des bases est gardée tant que leurs fichiers (taille,
+    /// date) ne changent pas, et refaite dès qu'une base ou son journal change.
+    #[test]
+    fn analyse_des_bases_gardee_en_memoire() {
+        let dir = std::env::temp_dir().join(format!("rewind-test-medal-{}", crate::library::new_id())).join("Databases");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("medal-test.db");
+        let content = |fps: &str| {
+            let mut b = Vec::new();
+            b.extend(b"Hotkeys\xdb\x01K\xccBgaction\xc7\x0eclip;length=30gdevice\x87keyboardGtype\xb7short_pressginputs'F8\xccH");
+            b.extend(format!("TargetFPS#{fps}").as_bytes());
+            b.extend(b"Bitrate#10Resolution\xcc\x17WwidthC1920gheightC1080ClipFolder\x98C:\\\\Medal%");
+            b
+        };
+        std::fs::write(&db, content("60")).unwrap();
+        let first = db_facts(std::slice::from_ref(&dir));
+        assert_eq!(first, analyze(&[content("60")]), "même résultat que l'analyse directe");
+        assert_eq!((first.hotkey.as_deref(), first.clip_seconds, first.fps, first.bitrate, first.resolution), (Some("F8"), Some(30), Some(60), Some(10), Some(1080)));
+        assert_eq!(first.clip_folders, vec!["C:\\\\Medal".to_string()]);
+        // Même taille, même date : pas relue (le contenu changé en douce n'est pas vu)
+        let when = std::fs::metadata(&db).unwrap().modified().unwrap();
+        std::fs::write(&db, content("30")).unwrap();
+        std::fs::File::options().write(true).open(&db).unwrap().set_modified(when).unwrap();
+        assert_eq!(db_facts(std::slice::from_ref(&dir)).fps, Some(60), "analyse gardée");
+        // Date changée : relue
+        std::fs::File::options().write(true).open(&db).unwrap().set_modified(when + std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(db_facts(std::slice::from_ref(&dir)).fps, Some(30));
+        // Un journal apparaît (valeurs récentes, lues en premier) : relue
+        std::fs::write(wal_of(&db), b"TargetFPS#90").unwrap();
+        assert_eq!(db_facts(std::slice::from_ref(&dir)).fps, Some(90));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

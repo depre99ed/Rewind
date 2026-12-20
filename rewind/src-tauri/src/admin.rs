@@ -9,7 +9,7 @@
 use crate::{inputs, util};
 use anyhow::{Result, bail};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const TASK: &str = "Rewind\\Entrees administrateur";
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -169,8 +169,40 @@ fn task_run(name: &str) -> bool {
     util::command(&schtasks()).args(["/Run", "/TN", name]).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// Tâche « Rewind administrateur » : état gardé en mémoire (audit de performances du 2026-12-20).
+/// L'interface le redemande toutes les 5 s (barre latérale) et chaque demande lançait un
+/// `schtasks /Query`, soit 720 processus par heure de jeu. Il est maintenant lu UNE fois par lancement
+/// (au premier besoin : `start_elevated` au lancement, sinon la première demande de l'interface), puis
+/// tenu à jour par `enable_main` / `disable_main`, les seuls endroits où Rewind crée ou retire la tâche.
+/// Une tâche ajoutée ou supprimée à la main dans le Planificateur de tâches n'est vue qu'au lancement suivant.
+static MAIN_STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+const UNKNOWN: u8 = 0;
+const ABSENT: u8 = 1;
+const PRESENT: u8 = 2;
+
+/// Lecture unique : `query` ne sert que si l'état n'est pas encore connu. Un changement noté pendant
+/// la lecture (activation ou retrait dans les Réglages) est plus récent : il garde la priorité.
+fn read_once(state: &AtomicU8, query: impl FnOnce() -> bool) -> bool {
+    match state.load(Ordering::Acquire) {
+        UNKNOWN => {
+            let on = query();
+            match state.compare_exchange(UNKNOWN, if on { PRESENT } else { ABSENT }, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => on,
+                Err(newer) => newer == PRESENT,
+            }
+        }
+        known => known == PRESENT,
+    }
+}
+
+/// La tâche vient d'être créée (true) ou retirée (false) par Rewind.
+fn remember_main(on: bool) {
+    MAIN_STATE.store(if on { PRESENT } else { ABSENT }, Ordering::Release);
+}
+
+/// Rewind est-il lancé en administrateur par la tâche ? Ne lance `schtasks` qu'au premier appel.
 pub fn main_enabled() -> bool {
-    task_exists(MAIN_TASK)
+    read_once(&MAIN_STATE, || task_exists(MAIN_TASK))
 }
 
 /// Crée une tâche « droits les plus élevés » qui lance cet exécutable (une invite Windows).
@@ -412,7 +444,10 @@ pub fn start_elevated(tray: bool) -> bool {
     let _ = std::fs::create_dir_all(util::data_dir());
     let _ = std::fs::write(&asked, "1");
     match create_task(MAIN_TASK, "", "Rewind : clips instantanés, lancé en administrateur pour voir les touches des jeux") {
-        Ok(()) => task_run(MAIN_TASK),
+        Ok(()) => {
+            remember_main(true);
+            task_run(MAIN_TASK)
+        }
         Err(_) => false,
     }
 }
@@ -423,6 +458,7 @@ pub fn enable_main() -> Result<()> {
         bail!("indisponible dans une version de développement");
     }
     create_task(MAIN_TASK, "", "Rewind : clips instantanés, lancé en administrateur pour voir les touches des jeux")?;
+    remember_main(true);
     log::info!("Rewind sera lancé en administrateur (tâche « {MAIN_TASK} ») : relance");
     // Le nouveau Rewind (administrateur) attend que celui-ci soit fermé (`wait_previous`), puis démarre.
     // Avant la 0.3.7 : `cmd /C ping -n 3 127.0.0.1 >nul & schtasks /Run…`, une temporisation que les
@@ -468,6 +504,8 @@ pub fn wait_previous() {
 /// Réglages : ne plus lancer Rewind en administrateur (une invite). Effet au prochain lancement.
 pub fn disable_main() -> Result<()> {
     elevated_schtasks(&format!("/Delete /TN \"{MAIN_TASK}\" /F"))?;
+    // Sinon les Réglages afficheraient « Activé » jusqu'au prochain lancement
+    remember_main(false);
     log::info!("Rewind ne sera plus lancé en administrateur");
     Ok(())
 }
@@ -475,6 +513,33 @@ pub fn disable_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tâche « Rewind administrateur » (audit de performances du 2026-12-20) : `schtasks` n'est lancé
+    /// qu'une fois, puis plus jamais ; un retrait fait pendant la lecture n'est pas écrasé par elle.
+    #[test]
+    fn etat_de_la_tache_lu_une_seule_fois() {
+        let state = AtomicU8::new(UNKNOWN);
+        let calls = std::cell::Cell::new(0);
+        let query = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        assert!(read_once(&state, query));
+        assert!(read_once(&state, query));
+        assert!(read_once(&state, query));
+        assert_eq!(calls.get(), 1, "une seule lecture par lancement");
+        // Retrait dans les Réglages : l'état change sans nouvelle lecture
+        state.store(ABSENT, Ordering::Release);
+        assert!(!read_once(&state, || -> bool { panic!("aucune lecture attendue") }));
+        // Retrait pendant la première lecture : le plus récent gagne
+        let state = AtomicU8::new(UNKNOWN);
+        let racing = || {
+            state.store(ABSENT, Ordering::Release);
+            true
+        };
+        assert!(!read_once(&state, racing));
+        assert_eq!(state.load(Ordering::Acquire), ABSENT);
+    }
 
     /// Passage en administrateur : le nouveau Rewind attend la fin de l'ancien (sans cmd ni ping).
     #[test]

@@ -90,8 +90,11 @@ struct Capture {
     got_video: bool,
     /// Mode RAM : réception des segments image et son (arrêtée après FFmpeg, voir Drop)
     ram: Option<(crate::ram::Sink, Option<crate::ram::Sink>)>,
-    /// Mode RAM : nombre de passages où le segment annoncé n'était pas encore reçu
-    ram_wait: u32,
+    /// Mode RAM, listes image et son : depuis quand le segment annoncé attend ses données (None : rien en attente).
+    /// Une échéance en temps (`RAM_WAIT`), pas un nombre de passages : les listes sont lues toutes les 250 ms par le
+    /// moteur, mais aussi toutes les 25 ms pendant l'attente d'un clip (audit de performances du 2026-12-20) ;
+    /// 8 passages n'auraient plus fait que 0,2 s et le segment aurait été écarté : un trou dans le clip.
+    ram_wait: [Option<Instant>; 2],
     width: u32,
     height: u32,
     fps: u32,
@@ -283,7 +286,7 @@ pub struct Status {
 
 pub struct Recorder {
     capture: Option<Capture>,
-    /// Segments vidéo (1 s) et audio (2 s), horodatés à l'heure du PC
+    /// Segments vidéo et audio (1 s chacun), horodatés à l'heure du PC
     pub segments: VecDeque<Segment>,
     pub audio_segments: VecDeque<Segment>,
     settings: Settings,
@@ -518,7 +521,7 @@ impl Recorder {
             // Mode RAM : le fil de réception range le dernier segment juste après la fin de FFmpeg
             if c.ram.is_some() {
                 for _ in 0..6 {
-                    if c.ram_wait == 0 {
+                    if c.ram_wait.iter().all(Option::is_none) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -530,8 +533,38 @@ impl Recorder {
 
     fn read_lists(c: &mut Capture, video: &mut VecDeque<Segment>, audio: &mut VecDeque<Segment>) {
         let ram = c.ram.is_some();
-        read_list(&c.dir, "video.csv", &mut c.vcsv, c.session, video, ram, &mut c.ram_wait);
-        read_list(&c.dir, "audio.csv", &mut c.acsv, c.session, audio, ram, &mut c.ram_wait);
+        let [video_wait, audio_wait] = &mut c.ram_wait;
+        read_list(&c.dir, "video.csv", &mut c.vcsv, c.session, video, ram, video_wait);
+        read_list(&c.dir, "audio.csv", &mut c.acsv, c.session, audio, ram, audio_wait);
+    }
+
+    /// Nouveaux segments écrits par FFmpeg (listes image et son), et ce qui en dépend : chien de garde « image /
+    /// son figé », repli d'encodage mémorisé, compteur de pannes. Appelé par `tick` (4 fois par seconde) et par
+    /// `wait_written` (audit de performances du 2026-12-20 : un clip ne patiente plus jusqu'au passage suivant du
+    /// moteur pour voir le segment qui contient sa fin, +125 ms en moyenne). Rien en pause ni disque plein, comme `tick`.
+    fn poll_lists(&mut self) {
+        if self.paused || self.disk_low {
+            return;
+        }
+        let Some(c) = self.capture.as_mut() else { return };
+        let before = self.segments.len();
+        let before_audio = self.audio_segments.len();
+        Self::read_lists(c, &mut self.segments, &mut self.audio_segments);
+        if self.audio_segments.len() > before_audio {
+            c.last_audio = Instant::now();
+        }
+        if self.segments.len() > before {
+            c.last_video = Instant::now();
+            if !c.got_video && self.fallback == 1 {
+                save_fallback(&self.fallback_key, 1);
+            }
+            c.got_video = true;
+            self.early_crashes = 0;
+            self.error.clear();
+            if c.started.elapsed() > Duration::from_secs(20) {
+                self.failures = 0;
+            }
+        }
     }
 
     /// Appelé ~4 fois par seconde par le fil de surveillance.
@@ -632,26 +665,7 @@ impl Recorder {
                 tracks: c.tracks.clone(),
             });
         }
-        if let Some(c) = self.capture.as_mut() {
-            let before = self.segments.len();
-            let before_audio = self.audio_segments.len();
-            Self::read_lists(c, &mut self.segments, &mut self.audio_segments);
-            if self.audio_segments.len() > before_audio {
-                c.last_audio = Instant::now();
-            }
-            if self.segments.len() > before {
-                c.last_video = Instant::now();
-                if !c.got_video && self.fallback == 1 {
-                    save_fallback(&self.fallback_key, 1);
-                }
-                c.got_video = true;
-                self.early_crashes = 0;
-                self.error.clear();
-                if c.started.elapsed() > Duration::from_secs(20) {
-                    self.failures = 0;
-                }
-            }
-        }
+        self.poll_lists();
         self.prune(now);
     }
 
@@ -944,7 +958,7 @@ impl Recorder {
             j.adopt(&child);
         }
 
-        // 2) Son : mixage + une piste par source, segments de 2 s calés sur l'horloge
+        // 2) Son : mixage + une piste par source, segments d'1 s calés sur l'horloge
         let mut tracks: Vec<String> = Vec::new();
         let mut audio_child = None;
         let mut ram_audio: Option<crate::ram::Sink> = None;
@@ -1009,9 +1023,11 @@ impl Recorder {
                 aargs.push(m.clone());
             }
             let mut push = |items: &[&str]| aargs.extend(items.iter().map(|x| x.to_string()));
+            // Morceaux d'1 s (audit de performances du 2026-12-20 ; avant : 2 s) : un clip attend que le morceau de
+            // son qui contient sa fin soit fermé, en moyenne ~0,5 s de moins (au pire ~1 s), comme l'image.
             push(&[
                 "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-f", "segment", "-segment_format", "matroska",
-                "-segment_time", "2", "-segment_atclocktime", "1", "-reset_timestamps", "1", "-segment_list",
+                "-segment_time", "1", "-segment_atclocktime", "1", "-reset_timestamps", "1", "-segment_list",
                 "audio.csv", "-segment_list_type", "csv", "-segment_list_size", "0", &audio_out,
             ]);
             fs::write(dir.join("command-audio.txt"), aargs.join(" ")).ok();
@@ -1051,7 +1067,7 @@ impl Recorder {
             encoder,
             got_video: false,
             ram: ram_video.map(|v| (v, ram_audio)),
-            ram_wait: 0,
+            ram_wait: [None, None],
             width,
             height,
             fps,
@@ -1166,13 +1182,17 @@ impl Recorder {
     }
 
     /// Vrai quand l'image ET le son jusqu'à `end` sont écrits sur le disque.
-    /// Le son est découpé en morceaux de 2 s : sans cette attente, la fin du clip était muette
-    /// (jusqu'à 1 s sans son, vu sur de vrais clips CS2 et par le test d'endurance du 2026-11-13).
+    /// Le son est découpé en morceaux (2 s jusqu'à la 0.4.20, 1 s depuis) : sans cette attente, la fin du clip était
+    /// muette (jusqu'à 1 s sans son, vu sur de vrais clips CS2 et par le test d'endurance du 2026-11-13).
     pub fn written_until(&self, end: f64) -> bool {
         let video = self.segments.back().is_some_and(|s| s.end >= end - 0.25);
+        // Son : à 0,05 s près, le seuil au-delà duquel l'assemblage complète la fin de silence (export :
+        // `early_end > 0.05`, son réencodé avec apad). Avec 0,15 s et des morceaux d'1 s, ~10 % des clips
+        // finissaient par 50 à 150 ms de silence (relecture du 2026-12-20) ; ils attendent maintenant le
+        // morceau suivant (jusqu'à ~1 s, +0,1 s en moyenne) et leur son n'est plus réencodé.
         let audio = match &self.capture {
             Some(c) if c.audio_child.is_some() => {
-                self.audio_segments.back().is_some_and(|a| a.session == c.session && a.end >= end - 0.15)
+                self.audio_segments.back().is_some_and(|a| a.session == c.session && a.end >= end - 0.05)
             }
             _ => true,
         };
@@ -1388,24 +1408,56 @@ pub struct ExportRequest {
     pub folder: PathBuf,
 }
 
+/// Dernière attente de `wait_written` sur ce fil, pour la ligne de journal de l'export qui la suit sur le même fil
+/// (lib.rs : `save_clip_blocking`). Rien n'est changé à l'export lui-même.
+#[derive(Clone, Copy)]
+struct Waited {
+    /// Heure de fin demandée (le même `end` que l'export)
+    end: f64,
+    /// Fin de l'attente
+    at: Instant,
+    took: Duration,
+}
+
+thread_local! {
+    static LAST_WAIT: std::cell::Cell<Option<Waited>> = const { std::cell::Cell::new(None) };
+}
+
+/// Mode RAM : temps laissé au fil de réception pour ranger un segment déjà annoncé dans la liste (`read_list`).
+const RAM_WAIT: Duration = Duration::from_secs(2);
+
 /// Attend (au plus `max`) que la période jusqu'à `end` soit écrite, image et son.
 /// Le fil de surveillance continue de faire tourner l'enregistreur pendant ce temps.
+///
+/// Audit de performances du 2026-12-20 : les listes de segments sont lues ici aussi, toutes les 25 ms. Avant, seul
+/// le passage du moteur (toutes les 250 ms) les lisait, et l'attente se réveillait toutes les 60 ms : le segment qui
+/// contient la fin du clip n'était vu qu'avec ~150 ms de retard en moyenne.
 pub fn wait_written(recorder: &Mutex<Recorder>, end: f64, max: Duration) -> bool {
-    let deadline = Instant::now() + max;
+    let start = Instant::now();
+    let deadline = start + max;
+    let note = |complete: bool| {
+        LAST_WAIT.with(|w| w.set(Some(Waited { end, at: Instant::now(), took: start.elapsed() })));
+        complete
+    };
     loop {
-        if recorder.lock().written_until(end) {
-            return true;
+        {
+            let mut r = recorder.lock();
+            r.poll_lists();
+            if r.written_until(end) {
+                return note(true);
+            }
         }
         if Instant::now() > deadline {
             log::warn!("le tampon n'a pas rattrapé l'heure demandée : clip fait avec ce qui est écrit");
-            return false;
+            return note(false);
         }
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
 /// Lit les nouvelles lignes complètes d'une liste de segments (« fichier,début,fin »).
-fn read_list(dir: &Path, list: &str, offset: &mut u64, session: u64, segments: &mut VecDeque<Segment>, ram: bool, ram_wait: &mut u32) {
+/// `ram_wait` (mode RAM) : depuis quand le segment en tête attend ses données, voir `RAM_WAIT`.
+fn read_list(dir: &Path, list: &str, offset: &mut u64, session: u64, segments: &mut VecDeque<Segment>, ram: bool, ram_wait: &mut Option<Instant>) {
     let Ok(mut file) = fs::File::open(dir.join(list)) else { return };
     if file.seek(SeekFrom::Start(*offset)).is_err() {
         return;
@@ -1440,18 +1492,21 @@ fn read_list(dir: &Path, list: &str, offset: &mut u64, session: u64, segments: &
         let bytes = if ram {
             match crate::ram::get(name) {
                 Some(d) => d.len() as u64,
-                // Annoncé avant d'être entièrement reçu : on réessaie au prochain passage (2 s au plus)
-                None if *ram_wait < 8 => {
-                    *ram_wait += 1;
-                    *offset = base + line_start as u64;
-                    return;
+                None => {
+                    // Annoncé avant d'être entièrement reçu : on réessaie au prochain passage (2 s au plus, en temps :
+                    // la liste peut être lue toutes les 25 ms pendant l'attente d'un clip)
+                    let since = *ram_wait.get_or_insert_with(Instant::now);
+                    if since.elapsed() < RAM_WAIT {
+                        *offset = base + line_start as u64;
+                        return;
+                    }
+                    0
                 }
-                None => 0,
             }
         } else {
             fs::metadata(&file).map(|m| m.len()).unwrap_or(0)
         };
-        *ram_wait = 0;
+        *ram_wait = None;
         if bytes == 0 || end <= start {
             continue;
         }
@@ -1459,9 +1514,46 @@ fn read_list(dir: &Path, list: &str, offset: &mut u64, session: u64, segments: &
     }
 }
 
+/// Où prendre la miniature d'un clip d'un seul morceau sans attendre le MP4 final (audit de performances du
+/// 2026-12-20) : le segment image du tampon qui contient l'instant `at` du clip, avec la position dans ce segment
+/// (ms), puis la 1re image du segment suivant (si `at` tombe après la dernière image d'un segment, c'est elle que
+/// l'ancienne méthode prenait). Mêmes calculs que l'assemblage par « concat » : chaque segment commence à la somme
+/// des durées écrites dans la liste (µs), ramenée à la ms (base de temps des segments Matroska). L'instant est
+/// arrondi au centième comme avant (`ffmpeg::thumbnail` : « -ss {at:.2} ») : même image (vérifié octet par octet
+/// sur les essais du 2026-12-20, REWIND_TEST_PROBE=1). Clip recollé : pas ici, voir `export`.
+fn thumb_sources(files: &[PathBuf], durations: &[f64], at: f64) -> Vec<(PathBuf, i64)> {
+    let mut acc = 0i64; // µs, comme « duration » dans la liste de concat
+    let starts: Vec<i64> = durations
+        .iter()
+        .map(|&d| {
+            let start_ms = (acc + 500).div_euclid(1000);
+            acc += (d * 1e6).round() as i64;
+            start_ms
+        })
+        .collect();
+    let target = (at.max(0.0) * 100.0).round() as i64 * 10;
+    // Segment qui contient l'instant : le dernier qui commence avant lui
+    let Some(k) = starts.iter().rposition(|&s| s <= target) else { return Vec::new() };
+    let Some(file) = files.get(k) else { return Vec::new() };
+    let mut out = vec![(file.clone(), target - starts[k])];
+    if let Some(next) = files.get(k + 1) {
+        out.push((next.clone(), 0));
+    }
+    out
+}
+
 /// Assemble le clip (sans réencodage), crée la miniature et renvoie la fiche du clip.
+///
+/// Audit de performances du 2026-12-20 (délai entre la touche et « clip enregistré ») : les segments image après le
+/// 1er ne sont plus « sondés » en entier par FFmpeg (voir `write_list`, MP4 identique) ; la miniature est faite
+/// PENDANT l'assemblage, depuis le segment du tampon qui contient l'image voulue (avant : après, depuis le MP4 final,
+/// gardé en repli) ; un clip d'un seul morceau qui va jusqu'à la fin demandée n'est plus relu par ffprobe (sa durée
+/// est celle donnée à `-t`) ; une ligne de journal donne la durée de chaque étape.
 pub fn export(mut prepared: PreparedExport, req: ExportRequest) -> Result<Clip> {
     let _urgent = util::Urgent::begin(); // clip demandé : priorité normale-basse même en jeu
+    let started = Instant::now();
+    // Attente du tampon faite juste avant sur ce fil (lib.rs : save_clip_blocking), pour le journal
+    let waited = LAST_WAIT.with(|w| w.take()).filter(|w| w.end == req.end);
     // Segments RAM gardés de côté par `prepare_export_deferred` : écrits maintenant, hors verrou
     for p in prepared.pending.drain(..) {
         let r = match p {
@@ -1473,15 +1565,26 @@ pub fn export(mut prepared: PreparedExport, req: ExportRequest) -> Result<Clip> 
             return Err(e).context("copie du tampon");
         }
     }
+    let copied = started.elapsed();
+    let id = library::new_id();
+    let thumb = library::thumbs_dir().join(format!("{id}.jpg"));
     let reserved: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
     let result = (|| -> Result<Clip> {
         let tools = ffmpeg::tools()?;
         let quote = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
-        let write_list = |name: &str, files: &[PathBuf], durations: &[f64]| -> Result<PathBuf> {
+        // `light` (segments image) : chaque segment après le 1er est à peine sondé. Audit de performances du
+        // 2026-12-20 : pour « sonder » chaque segment, FFmpeg en décodait 7 images (~65 ms par segment : 2 s sur un
+        // clip de 30 s, la plus grosse part de l'attente après la touche). Seul le 1er segment fixe les réglages de
+        // la piste copiée : le MP4 obtenu est identique octet pour octet (vérifié), assemblage 2,1 s → 0,9 s.
+        let write_list = |name: &str, files: &[PathBuf], durations: &[f64], light: bool| -> Result<PathBuf> {
             let list = prepared.work.join(name);
             let mut text = String::new();
-            for (f, d) in files.iter().zip(durations) {
+            for (k, (f, d)) in files.iter().zip(durations).enumerate() {
                 text.push_str(&format!("file '{}'\nduration {d:.6}\n", quote(f)));
+                if light && k > 0 {
+                    // « option » s'applique au fichier qui la précède
+                    text.push_str("option probesize 65536\noption analyzeduration 100000\n");
+                }
             }
             fs::write(&list, text)?;
             Ok(list)
@@ -1503,108 +1606,170 @@ pub fn export(mut prepared: PreparedExport, req: ExportRequest) -> Result<Clip> 
             }
             cmd.args(["-metadata", &format!("title={}", req.title), "-movflags", "+faststart"]);
         };
-        // Chaque morceau : image + son recalé, coupé à sa durée exacte
-        let mut part_files = Vec::new();
-        let mut total = 0.0;
-        for (i, part) in prepared.parts.iter().enumerate() {
-            let last = i + 1 == prepared.parts.len();
-            let p_end = if last { req.end.min(part.last_end) } else { part.last_end };
-            let duration = (p_end - part.first_start).max(if single { 0.5 } else { 0.05 });
-            total += duration;
-            let list = write_list(&format!("video{i}.txt"), &part.files, &part.durations)?;
-            let mut cmd = util::command(&tools.ffmpeg);
-            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
-            // Morceaux à recoller : le son est réencodé (rapide) pour être coupé pile au début et
-            // complété jusqu'à la fin de l'image. Copié tel quel, il débordait de ~0,8 s avant l'image
-            // et décalait le départ de la vidéo (test --stitch du 2026-11-13).
-            // Son qui démarre après l'image (juste après une relance, le son repart ~0,5 s après) :
-            // on le réencode aussi, précédé de silence, pour que son et image commencent ensemble
-            // (test d'endurance de 3 h : 10 clips « son qui commence à 0,3-0,7 s »).
-            // Son qui s'arrête avant l'image (son tué pendant le clip, test d'endurance d'1 h :
-            // « son 15,28 s, image 15,86 s ») : même traitement, complété de silence jusqu'au bout.
-            let late = part.audio_start - part.first_start;
-            let early_end = p_end - part.audio_end;
-            let encode_audio = !prepared.tracks.is_empty() && (!single || (!part.audio_files.is_empty() && (late > 0.05 || early_end > 0.05)));
-            if !part.audio_files.is_empty() && early_end > 0.05 {
-                log::info!("son fini {early_end:.2} s avant l'image : complété de silence");
-            }
-            if !part.audio_files.is_empty() {
-                let alist = write_list(&format!("audio{i}.txt"), &part.audio_files, &part.audio_durations)?;
-                // Aligne le son sur l'image grâce à l'heure de début de chacun
-                let delta = part.first_start - part.audio_start;
-                if delta >= 0.0 {
-                    cmd.args(["-ss", &format!("{delta:.4}")]);
-                } else if !encode_audio {
-                    cmd.args(["-itsoffset", &format!("{:.4}", -delta)]);
-                }
-                cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(alist);
-                cmd.args(["-map", "0:v", "-map", "1:a"]);
-                if encode_audio {
-                    let mut af = String::new();
-                    if delta < 0.0 {
-                        af.push_str(&format!("adelay={}:all=1,", (-delta * 1000.0).round() as u64));
-                    }
-                    af.push_str("apad");
-                    cmd.args(["-af", &af]);
-                }
-            } else if encode_audio {
-                // Morceau sans son (le son a lâché) : silence, pour que les morceaux se recollent
-                cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v"]);
-                for _ in &prepared.tracks {
-                    cmd.args(["-map", "1:a"]);
-                }
-            } else {
-                cmd.args(["-map", "0:v"]);
-            }
-            cmd.args(["-t", &format!("{duration:.3}")]);
-            if encode_audio {
-                cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]);
-            } else {
-                cmd.args(["-c", "copy"]);
-            }
-            let target = if single { partial.clone() } else { prepared.work.join(format!("part{i}.mkv")) };
-            if single {
-                add_final_meta(&mut cmd);
-            }
-            cmd.arg(&target);
-            let output = cmd.stdin(Stdio::null()).output_timeout(std::time::Duration::from_secs(1200))?;
-            ffmpeg::checked(output, "Assemblage du clip")?;
-            part_files.push((target, duration));
-        }
-        if !single {
-            // Recollage des morceaux sans réencodage, chacun avec sa durée exacte
-            let mut text = String::new();
-            for (f, d) in &part_files {
-                text.push_str(&format!("file '{}'\nduration {d:.6}\n", quote(f)));
-            }
-            let list = prepared.work.join("parts.txt");
-            fs::write(&list, text)?;
-            let mut cmd = util::command(&tools.ffmpeg);
-            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
-            cmd.args(["-map", "0", "-c", "copy"]);
-            add_final_meta(&mut cmd);
-            cmd.arg(&partial);
-            let output = cmd.stdin(Stdio::null()).output_timeout(std::time::Duration::from_secs(1200))?;
-            ffmpeg::checked(output, "Recollage du clip")?;
-        }
-        fs::rename(&partial, &out)?;
-        let duration = total;
-
-        let id = library::new_id();
-        let thumb = library::thumbs_dir().join(format!("{id}.jpg"));
-        // Contrôle du fichier (durée réelle) et miniature EN MÊME TEMPS (audit 0.4.12 : ils se suivaient
-        // et retardaient l'annonce du clip). La miniature garde sa place dans la notification.
+        // Durée de chaque morceau, connue avant l'assemblage : la miniature en a besoin tout de suite
+        let durations: Vec<f64> = prepared
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let p_end = if i + 1 == prepared.parts.len() { req.end.min(part.last_end) } else { part.last_end };
+                (p_end - part.first_start).max(if single { 0.5 } else { 0.05 })
+            })
+            .collect();
+        let total: f64 = durations.iter().sum();
+        // Image de la miniature (la notification en jeu l'affiche) : le 1er repère, sinon aux 60 % du clip
         let thumb_at = req
             .markers
             .first()
-            .map(|(t, _, _)| prepared.clip_time(*t, req.end).clamp(0.0, (duration - 0.1).max(0.0)))
-            .unwrap_or(duration * 0.6);
-        let real = std::thread::scope(|sc| {
-            let probe = sc.spawn(|| ffmpeg::duration(&out));
-            let _ = ffmpeg::thumbnail(&out, thumb_at, &thumb);
-            probe.join().ok().flatten()
-        })
-        .unwrap_or(duration);
+            .map(|(t, _, _)| prepared.clip_time(*t, req.end).clamp(0.0, (total - 0.1).max(0.0)))
+            .unwrap_or(total * 0.6);
+        // Clip recollé : chaque morceau passe d'abord par un fichier Matroska où le son réencodé décale l'image d'une
+        // trame AAC (~21 ms, mesuré le 2026-12-20) : la miniature reste faite comme avant, depuis le MP4 final
+        let sources = if single { thumb_sources(&prepared.parts[0].files, &prepared.parts[0].durations, thumb_at) } else { Vec::new() };
+        let assembly_start = Instant::now();
+        let (assembled, early_thumb) = std::thread::scope(|sc| {
+            // Miniature depuis le tampon, pendant l'assemblage. Le garde « urgent » est propre à chaque fil : sans
+            // lui, la miniature passerait en priorité minimale pendant un jeu.
+            let job = (!sources.is_empty()).then(|| {
+                sc.spawn(|| {
+                    let _urgent = util::Urgent::begin();
+                    let t = Instant::now();
+                    let ok = sources.iter().any(|(file, at_ms)| {
+                        ffmpeg::thumbnail_ms(file, *at_ms, &thumb).is_ok() && fs::metadata(&thumb).is_ok_and(|m| m.len() > 0)
+                    });
+                    (ok, t.elapsed())
+                })
+            });
+            let assemble = |light: bool| -> Result<()> {
+                // Chaque morceau : image + son recalé, coupé à sa durée exacte
+                let mut part_files = Vec::new();
+                for (i, (part, &duration)) in prepared.parts.iter().zip(&durations).enumerate() {
+                    let last = i + 1 == prepared.parts.len();
+                    let p_end = if last { req.end.min(part.last_end) } else { part.last_end };
+                    let list = write_list(&format!("video{i}.txt"), &part.files, &part.durations, light)?;
+                    let mut cmd = util::command(&tools.ffmpeg);
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
+                    // Morceaux à recoller : le son est réencodé (rapide) pour être coupé pile au début et
+                    // complété jusqu'à la fin de l'image. Copié tel quel, il débordait de ~0,8 s avant l'image
+                    // et décalait le départ de la vidéo (test --stitch du 2026-11-13).
+                    // Son qui démarre après l'image (juste après une relance, le son repart ~0,5 s après) :
+                    // on le réencode aussi, précédé de silence, pour que son et image commencent ensemble
+                    // (test d'endurance de 3 h : 10 clips « son qui commence à 0,3-0,7 s »).
+                    // Son qui s'arrête avant l'image (son tué pendant le clip, test d'endurance d'1 h :
+                    // « son 15,28 s, image 15,86 s ») : même traitement, complété de silence jusqu'au bout.
+                    let late = part.audio_start - part.first_start;
+                    let early_end = p_end - part.audio_end;
+                    let encode_audio =
+                        !prepared.tracks.is_empty() && (!single || (!part.audio_files.is_empty() && (late > 0.05 || early_end > 0.05)));
+                    if !part.audio_files.is_empty() && early_end > 0.05 {
+                        log::info!("son fini {early_end:.2} s avant l'image : complété de silence");
+                    }
+                    if !part.audio_files.is_empty() {
+                        let alist = write_list(&format!("audio{i}.txt"), &part.audio_files, &part.audio_durations, false)?;
+                        // Aligne le son sur l'image grâce à l'heure de début de chacun
+                        let delta = part.first_start - part.audio_start;
+                        if delta >= 0.0 {
+                            cmd.args(["-ss", &format!("{delta:.4}")]);
+                        } else if !encode_audio {
+                            cmd.args(["-itsoffset", &format!("{:.4}", -delta)]);
+                        }
+                        cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(alist);
+                        cmd.args(["-map", "0:v", "-map", "1:a"]);
+                        if encode_audio {
+                            let mut af = String::new();
+                            if delta < 0.0 {
+                                af.push_str(&format!("adelay={}:all=1,", (-delta * 1000.0).round() as u64));
+                            }
+                            af.push_str("apad");
+                            cmd.args(["-af", &af]);
+                        }
+                    } else if encode_audio {
+                        // Morceau sans son (le son a lâché) : silence, pour que les morceaux se recollent
+                        cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v"]);
+                        for _ in &prepared.tracks {
+                            cmd.args(["-map", "1:a"]);
+                        }
+                    } else {
+                        cmd.args(["-map", "0:v"]);
+                    }
+                    cmd.args(["-t", &format!("{duration:.3}")]);
+                    if encode_audio {
+                        cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000"]);
+                    } else {
+                        cmd.args(["-c", "copy"]);
+                    }
+                    let target = if single { partial.clone() } else { prepared.work.join(format!("part{i}.mkv")) };
+                    if single {
+                        add_final_meta(&mut cmd);
+                    }
+                    cmd.arg(&target);
+                    let output = cmd.stdin(Stdio::null()).output_timeout(std::time::Duration::from_secs(1200))?;
+                    ffmpeg::checked(output, "Assemblage du clip")?;
+                    part_files.push((target, duration));
+                }
+                if !single {
+                    // Recollage des morceaux sans réencodage, chacun avec sa durée exacte
+                    let mut text = String::new();
+                    for (f, d) in &part_files {
+                        text.push_str(&format!("file '{}'\nduration {d:.6}\n", quote(f)));
+                    }
+                    let list = prepared.work.join("parts.txt");
+                    fs::write(&list, text)?;
+                    let mut cmd = util::command(&tools.ffmpeg);
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]).arg(&list);
+                    cmd.args(["-map", "0", "-c", "copy"]);
+                    add_final_meta(&mut cmd);
+                    cmd.arg(&partial);
+                    let output = cmd.stdin(Stdio::null()).output_timeout(std::time::Duration::from_secs(1200))?;
+                    ffmpeg::checked(output, "Recollage du clip")?;
+                }
+                fs::rename(&partial, &out)?;
+                Ok(())
+            };
+            // Sécurité : si l'assemblage allégé échoue (FFmpeg qui ne connaîtrait pas « option »…), essai comme avant
+            let assembled = assemble(true).or_else(|e| {
+                log::warn!("assemblage du clip : {e:#} ; nouvel essai sans l'allègement du sondage");
+                assemble(false)
+            });
+            (assembled, job.map_or((false, Duration::ZERO), |h| h.join().unwrap_or((false, Duration::ZERO))))
+        });
+        assembled?;
+        let assembly_took = assembly_start.elapsed();
+        let checking = Instant::now();
+        let (thumb_early, thumb_took) = early_thumb;
+        // Durée réelle. Un seul morceau qui va jusqu'à la fin demandée : celle donnée à `-t` (écart avec ffprobe mesuré
+        // sur les essais du 2026-12-20, voir le rapport). Morceaux recollés ou fin incomplète : ffprobe relit le fichier.
+        let probe_test = std::env::var_os("REWIND_TEST_PROBE").is_some();
+        let known = single && prepared.parts[0].last_end >= req.end - 0.25 && !probe_test;
+        let probed = std::thread::scope(|sc| {
+            let probe = (!known).then(|| {
+                sc.spawn(|| {
+                    let _urgent = util::Urgent::begin();
+                    ffmpeg::duration(&out)
+                })
+            });
+            if !thumb_early {
+                // Repli : l'ancienne méthode, depuis le MP4 final
+                let _ = ffmpeg::thumbnail(&out, thumb_at, &thumb);
+            }
+            probe.and_then(|h| h.join().ok().flatten())
+        });
+        if probe_test {
+            // Essai (REWIND_TEST_PROBE=1) : durée relue par ffprobe, et miniature refaite par l'ancienne méthode
+            // (depuis le MP4 final) pour vérifier que c'est bien la même image
+            let old = thumb.with_extension("ancienne.jpg");
+            let same = ffmpeg::thumbnail(&out, thumb_at, &old).is_ok()
+                && fs::read(&old).ok().is_some_and(|a| fs::read(&thumb).ok().is_some_and(|b| a == b));
+            let _ = fs::remove_file(&old);
+            log::info!(
+                "essai : durée donnée à -t {total:.3} s, ffprobe {:.3} s (écart {:+.0} ms) ; miniature {} à l'ancienne méthode",
+                probed.unwrap_or(-1.0),
+                (probed.unwrap_or(total) - total) * 1000.0,
+                if same { "identique" } else { "DIFFÉRENTE" }
+            );
+        }
+        let real = probed.unwrap_or(total);
+        let check_took = checking.elapsed();
         let markers = req
             .markers
             .iter()
@@ -1615,6 +1780,28 @@ pub fn export(mut prepared: PreparedExport, req: ExportRequest) -> Result<Clip> 
                 label: label.clone(),
             })
             .collect();
+        // Une ligne par clip : où passe le temps entre la fin demandée (≈ la touche pour un clip manuel) et le clip prêt
+        let ms = |d: Duration| d.as_millis();
+        let n = prepared.parts.len();
+        log::info!(
+            "clip prêt {:.0} ms après la fin demandée : attente du tampon {}, préparation {}, copie RAM {} ms, assemblage {} ms ({}), contrôle {} ms ({}), miniature {} ms {}",
+            (util::now() - req.end) * 1000.0,
+            waited.map_or_else(|| "non mesurée".to_string(), |w| format!("{} ms", ms(w.took))),
+            waited.map_or_else(|| "non mesurée".to_string(), |w| format!("{} ms", ms(started.saturating_duration_since(w.at)))),
+            ms(copied),
+            ms(assembly_took),
+            if n > 1 { format!("{n} morceaux recollés") } else { "1 morceau".to_string() },
+            ms(check_took),
+            if known { "durée connue" } else { "ffprobe" },
+            ms(thumb_took),
+            if thumb_early {
+                "pendant l'assemblage"
+            } else if sources.is_empty() {
+                "après l'assemblage (clip recollé)"
+            } else {
+                "ratée pendant l'assemblage, refaite après"
+            },
+        );
         Ok(Clip {
             id,
             path: out.to_string_lossy().to_string(),
@@ -1638,6 +1825,8 @@ pub fn export(mut prepared: PreparedExport, req: ExportRequest) -> Result<Clip> 
             }
             let _ = fs::remove_file(out.with_extension("partial.mp4"));
         }
+        // Miniature déjà faite pendant l'assemblage : sans clip, elle ne sert à rien
+        let _ = fs::remove_file(&thumb);
     }
     if std::env::var_os("REWIND_KEEP_WORK").is_none() {
         let _ = fs::remove_dir_all(&prepared.work);
@@ -1760,5 +1949,41 @@ mod tests {
         assert!((p.clip_time(110.0, 118.0) - 6.0).abs() < 1e-9);
         assert!((p.clip_time(119.0, 118.0) - 14.0).abs() < 1e-9, "borné à la fin du clip");
         assert!((p.clip_time(90.0, 118.0) - 0.0).abs() < 1e-9);
+    }
+
+    /// Miniature prise dans le tampon pendant l'assemblage : bon segment et bonne position, comme « concat ».
+    #[test]
+    fn miniature_dans_le_bon_segment() {
+        let f = |s: &str| PathBuf::from(s);
+        let files = vec![f("a0.mkv"), f("a1.mkv"), f("a2.mkv")];
+        let durations = [1.016, 0.984, 1.0];
+        assert_eq!(thumb_sources(&files, &durations, 1.5), vec![(f("a1.mkv"), 484), (f("a2.mkv"), 0)]);
+        assert_eq!(thumb_sources(&files, &durations, 0.0), vec![(f("a0.mkv"), 0), (f("a1.mkv"), 0)]);
+        assert_eq!(thumb_sources(&files, &durations, 2.5), vec![(f("a2.mkv"), 500)], "dernier segment : pas de suivant");
+        // Centième le plus proche, comme « -ss {at:.2} » de l'ancienne méthode
+        assert_eq!(thumb_sources(&files, &durations, 1.2349)[0], (f("a1.mkv"), 214));
+        // Début des segments arrondi à la ms comme « concat » : 0,9996 s → 1000 ms
+        assert_eq!(thumb_sources(&files[..2], &[0.9996, 1.0], 1.0)[0], (f("a1.mkv"), 0));
+        assert!(thumb_sources(&[], &[], 1.0).is_empty());
+    }
+
+    /// Mode RAM : un segment annoncé mais pas encore reçu est réessayé pendant 2 s, comptées en temps et plus en
+    /// passages (la liste est lue toutes les 25 ms pendant l'attente d'un clip), puis écarté.
+    #[test]
+    fn segment_ram_attendu_deux_secondes() {
+        let dir = std::env::temp_dir().join(format!("rewind-test-ram-attente-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("video.csv"), "rw-essai-v00000001.mkv,1766200000.000,1766200001.000\n").unwrap();
+        let (mut offset, mut segments, mut wait) = (0u64, VecDeque::new(), None);
+        for _ in 0..20 {
+            read_list(&dir, "video.csv", &mut offset, 1, &mut segments, true, &mut wait);
+        }
+        assert_eq!(offset, 0, "toujours en attente après 20 lectures rapprochées");
+        assert!(wait.is_some());
+        wait = Some(util::ago(RAM_WAIT + Duration::from_millis(10)));
+        read_list(&dir, "video.csv", &mut offset, 1, &mut segments, true, &mut wait);
+        assert!(offset > 0 && wait.is_none() && segments.is_empty(), "écarté après 2 s");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

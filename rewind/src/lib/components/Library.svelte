@@ -97,28 +97,200 @@
   );
   function open(c: Clip) { app.play(c, shown, shownLabel); }
 
+  // ---------------------------------------------------------------------------
+  // Rendu progressif (audit de performances du 2026-12-20). Avec 1 000 clips et plus, monter toutes les
+  // cartes à chaque retour sur « Clips » bloquait l'interface plusieurs centaines de ms et gardait un DOM
+  // énorme. On ne dessine que les premières cartes, par paquets de 60 ; le paquet suivant arrive quand le bas
+  // de la liste approche (sentinelle observée). Filtres, tri, recherche, sélection, « Tout sélectionner »,
+  // actions groupées et lecteur (suivant / précédent) restent sur la liste COMPLÈTE (`visible`, `groups`,
+  // `shown`) : seul le dessin est limité. Mêmes groupes et mêmes en-têtes (nombre et durée de tout le groupe).
+  // ---------------------------------------------------------------------------
+  const CHUNK = 60;
+  /** Ce qui ramène au premier paquet : autre filtre, collection, jeu, recherche, tri ou regroupement */
+  const pagingKey = $derived([filter, collection, game, query.trim().toLowerCase(), sort, group].join("\n"));
+  /** Cartes demandées : 60, puis 60 de plus chaque fois que le bas approche (loadMore) ; revient à 60 quand
+   *  pagingKey change (dérivé réinscriptible, Svelte 5.25 et plus) */
+  let wanted = $derived.by(() => {
+    void pagingKey;
+    return CHUNK;
+  });
+  // Dernière carte dessinée au calcul précédent (simple mémoire, pas un état) : un clip qui arrive en tête
+  // pendant une partie ne doit pas faire disparaître la dernière carte affichée. On dessine donc au moins
+  // jusqu'à elle (au plus un paquet de plus, pour ne jamais tout dessiner d'un coup).
+  let anchor = { key: "", id: "" };
+  const end = $derived.by(() => {
+    const list = shown;
+    let n = Math.min(list.length, wanted);
+    if (anchor.key === pagingKey && anchor.id) {
+      const i = list.findIndex((c) => c.id === anchor.id);
+      if (i >= n && i < n + CHUNK) n = i + 1;
+    }
+    anchor = { key: pagingKey, id: n > 0 ? list[n - 1].id : "" };
+    return n;
+  });
+  /** Groupes dessinés : les `end` premières cartes, dans l'ordre de l'écran (groupes entiers puis le début du suivant) */
+  const drawnGroups = $derived.by(() => {
+    if (end >= shown.length) return groups;
+    const out: typeof groups = [];
+    let left = end;
+    for (const g of groups) {
+      if (left <= 0) break;
+      out.push(g.clips.length <= left ? g : { ...g, clips: g.clips.slice(0, left) });
+      left -= g.clips.length;
+    }
+    return out;
+  });
+  function loadMore() {
+    if (end < shown.length) wanted = end + CHUNK;
+  }
+
+  // Place réservée aux cartes pas encore dessinées (relecture du 2026-12-20) : un espace vide sous la liste,
+  // de la hauteur exacte qu'aurait la suite (groupes, en-têtes, rangées, marges). La zone qui défile garde
+  // ainsi sa hauteur complète dès le départ : la fin est au même endroit, la touche Fin et la molette rapide
+  // y mènent comme avant. Calculée avec la grille réelle (nombre de colonnes, hauteur d'une carte et d'un
+  // en-tête, écarts) mesurée sur les cartes déjà dessinées par un ResizeObserver (fenêtre redimensionnée,
+  // autre taille de vignettes, police chargée). Elle est toujours SOUS le contenu : la corriger ne déplace
+  // jamais ce qui est affiché.
+  type Metrics = { cols: number; cardH: number; rowGap: number; headH: number; headGap: number; groupGap: number; footGap: number };
+  let scrollEl: HTMLDivElement | undefined = $state();
+  let metrics = $state<Metrics | null>(null);
+  const reserve = $derived.by(() => {
+    const m = metrics;
+    if (!m || end >= shown.length) return 0;
+    const rows = (n: number) => (n > 0 ? n * m.cardH + (n - 1) * m.rowGap : 0);
+    let left = end, h = 0;
+    for (const g of groups) {
+      const n = g.clips.length;
+      if (left >= n) { left -= n; continue; } // groupe déjà dessiné en entier
+      if (left > 0) {
+        // Groupe dessiné en partie : les rangées qui lui manquent
+        h += rows(Math.ceil(n / m.cols)) - rows(Math.ceil(left / m.cols));
+        left = 0;
+        continue;
+      }
+      h += m.headH + m.headGap + rows(Math.ceil(n / m.cols)) + m.groupGap; // groupe pas encore dessiné
+    }
+    // Le pied (caché tant que tout n'est pas dessiné) est déjà dans la page : son écart du haut ne se
+    // confond plus avec la marge du dernier groupe, on le retire de la place réservée
+    return Math.max(0, h - m.footGap);
+  });
+  // Mesures lues sur la première carte et le premier en-tête, après la mise en page (pas de calcul forcé)
+  const measuredSize = new Map<Element, number>();
+  let watched: { card: Element | null; head: Element | null } = { card: null, head: null };
+  let sizeObserver: ResizeObserver | undefined;
+  function measure() {
+    const { card, head } = watched;
+    const grid = card?.parentElement;
+    const groupEl = head?.parentElement;
+    const foot = scrollEl?.querySelector(".foot");
+    if (!card || !head || !grid || !groupEl || !foot) return;
+    const cardH = measuredSize.get(card), headH = measuredSize.get(head);
+    if (!cardH || !headH) return;
+    const gs = getComputedStyle(grid);
+    const next: Metrics = {
+      cols: Math.max(1, gs.gridTemplateColumns.split(" ").filter(Boolean).length),
+      cardH,
+      rowGap: parseFloat(gs.rowGap) || 0,
+      headH,
+      headGap: parseFloat(getComputedStyle(head).marginBottom) || 0,
+      groupGap: parseFloat(getComputedStyle(groupEl).marginBottom) || 0,
+      footGap: parseFloat(getComputedStyle(foot).marginTop) || 0,
+    };
+    const cur = untrack(() => metrics);
+    if (!cur || (Object.keys(next) as (keyof Metrics)[]).some((k) => Math.abs(next[k] - cur[k]) > 0.01)) metrics = next;
+  }
+  $effect(() => {
+    // La liste dessinée a changé (paquet, filtre, taille) : la première carte et le premier en-tête sont-ils
+    // toujours les mêmes éléments ? Sinon on observe les nouveaux (le ResizeObserver les mesure aussitôt).
+    void drawnGroups, size;
+    const card = scrollEl?.querySelector(".grid .card") ?? null;
+    const head = scrollEl?.querySelector(".ghead") ?? null;
+    if (card === watched.card && head === watched.head) return;
+    sizeObserver ??= new ResizeObserver((entries) => {
+      for (const e of entries) measuredSize.set(e.target, e.borderBoxSize?.[0]?.blockSize ?? e.contentRect.height);
+      measure();
+    });
+    for (const el of [watched.card, watched.head]) if (el) { sizeObserver.unobserve(el); measuredSize.delete(el); }
+    for (const el of [card, head]) if (el) sizeObserver.observe(el);
+    watched = { card, head };
+  });
+  $effect(() => () => sizeObserver?.disconnect());
+
+  // Groupes nouveaux à cause d'un paquet (défilement) : créés sans fondu d'entrée. Avant, tous les groupes
+  // étaient créés au premier affichage et ceux du bas faisaient leur fondu hors de la vue. Le premier
+  // affichage, un changement de filtre ou un nouveau clip gardent leur fondu, comme avant.
+  let fadeMemo = { key: "", wanted: 0, keys: new Set<string>() };
+  const quietGroups = $derived.by(() => {
+    const keys = new Set(drawnGroups.map((g) => g.key));
+    const quiet = new Set<string>();
+    if (fadeMemo.key === pagingKey && wanted > fadeMemo.wanted) for (const k of keys) if (!fadeMemo.keys.has(k)) quiet.add(k);
+    fadeMemo = { key: pagingKey, wanted, keys };
+    return quiet;
+  });
+  /** Décidé une seule fois, à la création du groupe (les mises à jour du paramètre sont ignorées) */
+  function entrance(node: HTMLElement, quiet: boolean) {
+    if (quiet) node.classList.add("quiet");
+  }
+
+  /** Place réservée (vide) sous la dernière carte : paquet suivant quand son haut arrive à moins de 1 200 px
+   *  du bas de la zone qui défile. Réobservée après chaque paquet (`update`) : tant qu'elle touche l'écran
+   *  (on a sauté tout en bas, ou dans la place réservée), les paquets s'enchaînent jusqu'à couvrir l'écran. */
+  function nearEnd(node: HTMLElement, _drawn: number) {
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadMore();
+    }, { root: node.parentElement, rootMargin: "0px 0px 1200px 0px" });
+    io.observe(node);
+    return {
+      update() {
+        io.unobserve(node);
+        io.observe(node);
+      },
+      destroy: () => io.disconnect(),
+    };
+  }
+
+  // Vidéo « À la une » (muette, décorative) : décodée seulement quand on peut la voir. Arrêtée quand la
+  // fenêtre est réduite ou derrière le jeu, quand le lecteur est ouvert par-dessus (la bibliothèque reste
+  // montée dessous) ou quand elle est sortie de l'écran (moins de 20 % visible) ; reprise dès qu'on la revoit
+  // (audit de performances du 2026-12-20). Le carrousel n'avance que dans ce cas aussi.
+  let heroVisible = $state(true);
+  const heroLive = $derived(activity.active && !app.openClip && heroVisible);
+  function watchHero(node: HTMLElement) {
+    const io = new IntersectionObserver((entries) => {
+      const e = entries[entries.length - 1];
+      heroVisible = e.isIntersecting && e.intersectionRatio >= 0.2;
+    }, { threshold: 0.2 });
+    io.observe(node);
+    return {
+      destroy: () => {
+        io.disconnect();
+        heroVisible = true;
+      },
+    };
+  }
   $effect(() => {
     if (heroVideo && hero) {
       const start = hero.markers.find((m) => m.kind !== "manual")?.time;
       heroVideo.currentTime = start ? Math.max(0, start - 2.5) : Math.min(2, hero.duration * 0.2);
-      if (untrack(() => activity.active)) heroVideo.play().catch(() => {});
+      if (untrack(() => heroLive)) heroVideo.play().catch(() => {});
     }
   });
-  // Vidéo « À la une » (muette, décorative) : arrêtée quand la fenêtre est réduite ou derrière le jeu,
-  // reprise au retour au premier plan. Le carrousel n'avance que fenêtre au premier plan.
   $effect(() => {
-    const on = activity.active;
+    const on = heroLive;
     const v = heroVideo;
     if (!v) return;
     if (!on) { if (!v.paused) v.pause(); }
     else if (v.paused) v.play().catch(() => {});
   });
   $effect(() => {
-    if (featured.length < 2 || !app.settings?.animations || !activity.active) return;
+    if (featured.length < 2 || !app.settings?.animations || !heroLive) return;
     const t = setInterval(() => (heroIndex = (heroIndex + 1) % featured.length), 11000);
     return () => clearInterval(t);
   });
 
+  // Sélection : un Set pour que chaque carte sache tout de suite si elle est choisie (avant : includes()
+  // sur toute la liste, pour chaque carte)
+  const selectedSet = $derived(new Set(selected));
   $effect(() => { if (!selected.length) collectionMenu = false; });
   function toggle(id: string) { selected = selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]; }
   async function fav(c: Clip) {
@@ -135,7 +307,7 @@
     } catch (e) { app.toast("err", t("Suppression impossible"), String(e)); }
   }
   function toStudio() {
-    const list = app.clips.filter((c) => selected.includes(c.id)).sort((a, b) => a.created - b.created);
+    const list = app.clips.filter((c) => selectedSet.has(c.id)).sort((a, b) => a.created - b.created);
     selected = [];
     app.openStudio(list);
   }
@@ -176,7 +348,7 @@
 {/snippet}
 
 <section class="lib">
-  <div class="scroll">
+  <div class="scroll" bind:this={scrollEl}>
     {#if app.ownClips.length === 0}
       <div class="empty appear">
         <h2>{t("Rewind enregistre en continu.")}</h2>
@@ -190,7 +362,7 @@
     {:else}
       {#if showHero && hero}
         <div class="hero appear" style="--c:{gameTone(hero.game)}">
-          <button class="hmedia" onclick={() => open(hero)} aria-label={t("Lire")}>
+          <button class="hmedia" use:watchHero onclick={() => open(hero)} aria-label={t("Lire")}>
             {#key hero.id}
               {#if hero.thumb}<img use:fit src={fileUrl(hero.thumb)} alt="" />{/if}
               <!-- svelte-ignore a11y_media_has_caption -->
@@ -283,17 +455,22 @@
       {#if visible.length === 0}
         <div class="none faint">{t("Aucun clip ne correspond.")}</div>
       {:else}
-        {#each groups as g (g.key)}
-          <div class="group" style="--c:{g.color || 'var(--line-2)'}">
+        {#each drawnGroups as g (g.key)}
+          <div class="group" use:entrance={quietGroups.has(g.key)} style="--c:{g.color || 'var(--line-2)'}">
             <div class="ghead"><h3>{#if g.color}<i></i>{/if}{g.title}</h3><span class="faint">{g.sub}</span></div>
             <div class="grid size-{size}">
               {#each g.clips as clip (clip.id)}
-                <ClipCard {clip} selected={selected.includes(clip.id)} selecting={selected.length > 0} onopen={() => open(clip)} onselect={() => toggle(clip.id)} onfav={() => fav(clip)} />
+                <ClipCard {clip} selected={selectedSet.has(clip.id)} selecting={selected.length > 0} onopen={() => open(clip)} onselect={() => toggle(clip.id)} onfav={() => fav(clip)} />
               {/each}
             </div>
           </div>
         {/each}
-        <p class="foot faint">{plural(app.ownClips.length, "{n} élément", "{n} éléments")} · {formatSize(totalSize)}</p>
+        {#if end < shown.length}
+          <!-- Rendu progressif : place (vide) des cartes pas encore dessinées ; le paquet suivant arrive quand elle approche -->
+          <div class="more" style="height:{reserve}px" use:nearEnd={end} aria-hidden="true"></div>
+        {/if}
+        <!-- Pied : toujours là pour la hauteur, visible une fois toutes les cartes dessinées (tout en bas, comme avant) -->
+        <p class="foot faint" class:pending={end < shown.length}>{plural(app.ownClips.length, "{n} élément", "{n} éléments")} · {formatSize(totalSize)}</p>
       {/if}
     {/if}
   </div>
@@ -382,6 +559,12 @@
   .grid.size-l { grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); }
   .none { padding: 60px 0; text-align: center; }
   .foot { text-align: center; font-size: 12px; margin-top: 10px; }
+  /* Rendu progressif : place réservée (vide), jamais prise comme repère du défilement (sinon le navigateur
+     suivrait le vide pendant que les paquets arrivent au-dessus) ; pied caché tant que tout n'est pas dessiné ;
+     groupe ajouté par un paquet : sans fondu d'entrée */
+  .more { overflow-anchor: none; }
+  .foot.pending { visibility: hidden; }
+  .group:global(.quiet) { animation: none; }
   .empty { max-width: 760px; margin: 70px auto; display: flex; flex-direction: column; gap: 14px; }
   .empty h2 { font-weight: 600; font-size: 28px; letter-spacing: -0.03em; margin: 0; }
   .empty p { margin: 0 0 12px; font-size: 15px; max-width: 560px; }

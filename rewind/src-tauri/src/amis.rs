@@ -13,23 +13,28 @@ use crate::{AppState, ffmpeg, library, util};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 
 pub(crate) const DEFAULT_URL: &str = "https://rewind-partage.rewind-clips.workers.dev";
 /// Relève de la boîte quand Rewind est ouvert (et tout de suite sur demande de l'interface)
 const POLL: Duration = Duration::from_secs(120);
 /// … et plus souvent quand la page Amis est affichée (une relève ≈ 1 Ko)
 const POLL_FOCUS: Duration = Duration::from_secs(30);
+/// Partage coupé (ou pas encore de compte) : le fil de relève dort ; par précaution, il relit quand même
+/// les réglages une fois par minute (audit de performances du 2026-12-20 ; avant : 2 fois par seconde, à vie)
+const IDLE: Duration = Duration::from_secs(60);
+/// Clip à recevoir pendant qu'un jeu est au premier plan : on regarde chaque seconde si le jeu est parti
+const GAME_CHECK: Duration = Duration::from_secs(1);
 
 fn base_url() -> String {
     std::env::var("REWIND_SHARE_URL").unwrap_or_else(|_| DEFAULT_URL.into()).trim_end_matches('/').to_string()
@@ -98,12 +103,19 @@ fn read_sealed(path: &Path) -> Option<SigningKey> {
     Some(SigningKey::from_bytes(&seed))
 }
 
-/// Compte ou clé modifiés : le fil de relève refait sa vérification tout de suite.
-static ACCOUNT_DIRTY: AtomicBool = AtomicBool::new(true);
+/// Compte ou clé modifiés (écrits ou effacés) : ce numéro augmente à chaque fois. Le fil de relève refait
+/// alors sa vérification tout de suite, et la clé de secours n'est déchiffrée de nouveau qu'à ce moment-là.
+static ACCOUNT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// À appeler APRÈS l'écriture ou l'effacement (le numéro protège les réponses gardées, voir recovery_here).
+fn account_changed() {
+    ACCOUNT_GEN.fetch_add(1, Ordering::SeqCst);
+    ring();
+}
 
 fn write_sealed(path: &Path, key: &SigningKey) -> Result<()> {
     std::fs::write(path, dpapi(&key.to_bytes(), true)?)?;
-    ACCOUNT_DIRTY.store(true, Ordering::SeqCst);
+    account_changed();
     Ok(())
 }
 
@@ -206,12 +218,32 @@ fn load_recovery() -> Option<SigningKey> {
     read_sealed(&recovery_path())
 }
 
-/// La clé de secours gardée sur ce PC est-elle celle du compte ?
+/// Dernière réponse de recovery_here : (numéro du compte, clé de secours du compte, gardée sur ce PC).
+static RECOVERY_SEEN: Mutex<Option<(u64, String, bool)>> = Mutex::new(None);
+
+/// La clé de secours gardée sur ce PC est-elle celle du compte ? Il faut la déchiffrer (DPAPI, un appel à
+/// LSASS) : avant, à chaque relève (toutes les 2 min, 30 s sur la page Amis) ; maintenant seulement quand
+/// le compte ou la clé a changé depuis la dernière fois (audit de performances du 2026-12-20).
 fn recovery_here(acc: Option<&Account>) -> bool {
-    match (acc, load_recovery()) {
-        (Some(a), Some(k)) => !a.recovery.is_empty() && a.recovery == pubkey_b64(&k),
-        _ => false,
+    let Some(a) = acc.filter(|a| !a.recovery.is_empty()) else { return false };
+    // Numéro lu AVANT le fichier : une écriture pendant la lecture l'augmente, la réponse gardée ne sert plus
+    let generation = ACCOUNT_GEN.load(Ordering::SeqCst);
+    if let Some((g, recovery, here)) = &*RECOVERY_SEEN.lock()
+        && *g == generation
+        && *recovery == a.recovery
+    {
+        return *here;
     }
+    let key = load_recovery();
+    let here = key.as_ref().is_some_and(|k| a.recovery == pubkey_b64(k));
+    // Seulement une réponse sûre est gardée : clé lue (la bonne ou une autre), ou aucun fichier de clé. Une
+    // lecture ratée (fichier verrouillé un instant, DPAPI indisponible) est refaite à la prochaine relève,
+    // comme avant : sinon la page Amis afficherait « clé de secours absente » toute la session (relecture
+    // du 2026-12-20), et « Créer une nouvelle clé » rendrait inutilisable celle que l'utilisateur a notée.
+    if key.is_some() || !recovery_path().exists() {
+        *RECOVERY_SEEN.lock() = Some((generation, a.recovery.clone(), here));
+    }
+    here
 }
 
 /// Passage de l'ancienne clé aléatoire à la clé du PC (une fois, au premier lancement de la 0.4.0).
@@ -273,7 +305,7 @@ fn load_account() -> Option<Account> {
 
 fn save_account(a: &Account) {
     let _ = std::fs::write(account_path(), serde_json::to_string_pretty(a).unwrap_or_default());
-    ACCOUNT_DIRTY.store(true, Ordering::SeqCst);
+    account_changed();
 }
 
 // ---------------------------------------------------------------------------
@@ -478,13 +510,49 @@ fn changed(app: &AppHandle) {
 /// Relève tout de suite (après une action de l'utilisateur).
 pub fn wake() {
     WAKE.store(true, Ordering::SeqCst);
+    ring();
 }
 
 static FOCUS: AtomicBool = AtomicBool::new(false);
 
 /// La page Amis est affichée (relève toutes les 30 s tant que la fenêtre est visible).
 pub fn set_focus(on: bool) {
-    FOCUS.store(on, Ordering::SeqCst);
+    if FOCUS.swap(on, Ordering::SeqCst) != on {
+        ring();
+    }
+}
+
+/// Sonnette du fil de relève (audit de performances du 2026-12-20). Avant, il se réveillait 2 fois par
+/// seconde à vie pour voir s'il avait quelque chose à faire, même partage coupé. Il dort maintenant jusqu'à
+/// la prochaine relève prévue, et on le sonne quand quelque chose change : action de l'utilisateur (wake),
+/// page Amis ouverte ou quittée (set_focus), partage activé ou coupé, compte modifié, fenêtre de Rewind
+/// revenue au premier plan.
+static BELL: Mutex<bool> = Mutex::new(false);
+static BELL_RUNG: Condvar = Condvar::new();
+
+fn ring() {
+    *BELL.lock() = true;
+    BELL_RUNG.notify_one();
+}
+
+/// Attend qu'on sonne, au plus `timeout`. Un coup de sonnette arrivé avant l'attente n'est pas perdu.
+fn wait_bell(timeout: Duration) {
+    let mut rung = BELL.lock();
+    if !*rung {
+        let _ = BELL_RUNG.wait_for(&mut rung, timeout);
+    }
+    *rung = false;
+}
+
+/// Combien de temps le fil de relève peut dormir (sauf si on le sonne). `active` : partage activé et
+/// compte prêt ; `every` : intervalle des relèves ; `game_wait` : un clip attend qu'un jeu quitte le
+/// premier plan pour être reçu.
+fn sleep_for(active: bool, every: Duration, since_last: Duration, game_wait: bool) -> Duration {
+    if !active {
+        return IDLE;
+    }
+    let next = every.saturating_sub(since_last);
+    if game_wait { next.min(GAME_CHECK) } else { next }
 }
 
 fn received_path() -> PathBuf {
@@ -502,14 +570,26 @@ fn save_received(list: &[Received]) {
     }
 }
 
+/// Transfert mis à jour dans l'état (le dernier modifié en tête, 30 au plus ; friends.svelte.ts fait pareil).
+fn store_transfer(t: Transfer) {
+    let mut v = view().lock();
+    v.transfers.retain(|x| x.key != t.key);
+    v.transfers.insert(0, t);
+    v.transfers.truncate(30);
+}
+
+/// Début, fin ou erreur d'un transfert : l'interface relit toute la vue.
 fn set_transfer(app: &AppHandle, t: Transfer) {
-    {
-        let mut v = view().lock();
-        v.transfers.retain(|x| x.key != t.key);
-        v.transfers.insert(0, t);
-        v.transfers.truncate(30);
-    }
+    store_transfer(t);
     changed(app);
+}
+
+/// Progression d'un transfert (3 à 4 fois par seconde) : seul ce transfert part à l'interface
+/// (« friends-transfer », fusionné par friends.svelte.ts). Avant, chaque pas lui faisait relire toute la
+/// vue, jusqu'à 500 clips reçus (audit de performances du 2026-12-20).
+fn set_progress(app: &AppHandle, t: &Transfer) {
+    store_transfer(t.clone());
+    let _ = app.emit("friends-transfer", t);
 }
 
 // ---------------------------------------------------------------------------
@@ -546,21 +626,34 @@ fn keep_recovery(acc: &Account, proposed: &SigningKey) {
         }
     } else if load_recovery().is_some_and(|k| pubkey_b64(&k) != acc.recovery) {
         let _ = std::fs::remove_file(recovery_path());
+        account_changed();
     }
 }
 
+/// Partage activé ou coupé ici (pas par save_settings). L'interface garde sa propre copie des réglages et
+/// la renvoie entière au prochain réglage modifié : sans cette annonce, elle remettait l'ancienne valeur de
+/// share_enabled (partage coupé ou rallumé tout seul). Le fil de relève, lui, est sonné tout de suite.
+fn settings_changed(app: &AppHandle, settings: crate::settings::Settings) {
+    let _ = app.emit("settings-changed", settings);
+    ring();
+}
+
 fn turn_on(app: &AppHandle) {
-    {
+    let settings = {
         let state = app.state::<AppState>();
         let mut s = state.settings.lock();
         s.share_enabled = true;
         let _ = s.save();
+        s.clone()
+    };
+    {
+        let mut v = view().lock();
+        v.enabled = true;
+        v.ready = true;
+        v.me = load_account();
+        v.recovery_here = recovery_here(v.me.as_ref());
     }
-    let mut v = view().lock();
-    v.enabled = true;
-    v.ready = true;
-    v.me = load_account();
-    v.recovery_here = recovery_here(v.me.as_ref());
+    settings_changed(app, settings);
 }
 
 /// Active le partage : crée l'identité (une fois) et obtient le code ami.
@@ -591,16 +684,18 @@ pub fn enable(app: &AppHandle, name: &str) -> Result<View> {
 }
 
 pub fn disable(app: &AppHandle) {
-    {
+    let settings = {
         let state = app.state::<AppState>();
         let mut s = state.settings.lock();
         s.share_enabled = false;
         let _ = s.save();
-    }
+        s.clone()
+    };
     let mut v = view().lock();
     v.enabled = false;
     v.online = false;
     drop(v);
+    settings_changed(app, settings);
     changed(app);
 }
 
@@ -678,7 +773,7 @@ pub fn delete_identity(app: &AppHandle) -> Result<()> {
     let _ = std::fs::remove_file(key_path());
     let _ = std::fs::remove_file(recovery_path());
     let _ = std::fs::remove_file(account_path());
-    ACCOUNT_DIRTY.store(true, Ordering::SeqCst);
+    account_changed();
     disable(app);
     {
         let mut v = view().lock();
@@ -925,9 +1020,18 @@ fn sync() -> Result<SyncResp> {
 
 /// Relève tout de suite, dans ce fil (actions de l'utilisateur) ; les erreurs restent dans l'état.
 fn sync_now(app: &AppHandle) {
+    sync_with(app, FOCUS.load(Ordering::SeqCst));
+}
+
+/// Relève. `show` : la page Amis est à l'écran. L'état « vérification… » n'est annoncé qu'à elle : ailleurs
+/// personne ne le voit, et l'interface relisait toute la vue pour rien, 2 fois par relève, même fenêtre
+/// cachée (audit de performances du 2026-12-20). La fin de la relève, elle, est toujours annoncée.
+fn sync_with(app: &AppHandle, show: bool) {
     migrate_to_device_key();
     view().lock().syncing = true;
-    changed(app);
+    if show {
+        changed(app);
+    }
     let result = sync();
     view().lock().syncing = false;
     match result {
@@ -976,14 +1080,19 @@ fn apply(app: &AppHandle, r: SyncResp) {
 /// Fil de relève : toutes les 2 minutes quand le partage est activé (30 s quand la page Amis est
 /// affichée), et tout de suite après une action.
 pub fn start(app: AppHandle) {
+    // Fenêtre de Rewind revenue au premier plan (réduite puis rouverte…) : le fil revoit tout de suite si la
+    // page Amis est à l'écran (relève toutes les 30 s), au lieu de regarder la fenêtre 2 fois par seconde
+    app.listen_any("tauri://focus", |_| ring());
     let _ = std::thread::Builder::new().name("amis".into()).spawn(move || {
         // Clips allégés d'un envoi interrompu (Rewind fermé pendant l'envoi)
         let _ = std::fs::remove_dir_all(dir().join("envoi"));
         let mut last = crate::util::ago(POLL);
         // 2026-11-24 : le compte et la clé (lecture de 2 fichiers + déchiffrement) étaient relus
-        // 2 fois par seconde, même partage coupé. Maintenant : au réveil, ou toutes les 10 s.
+        // 2 fois par seconde, même partage coupé. 2026-12-20 (audit de performances) : relus quand ils
+        // changent (numéro ACCOUNT_GEN), au réveil demandé, et au plus une fois par minute avant une relève.
         let mut ready = false;
-        let mut checked: Option<Instant> = None;
+        let mut seen: Option<u64> = None;
+        let mut checked = Instant::now();
         let mut pending_download = false;
         loop {
             let (enabled, auto) = {
@@ -992,24 +1101,28 @@ pub fn start(app: AppHandle) {
                 (s.share_enabled, s.share_auto_download)
             };
             let wake = WAKE.swap(false, Ordering::SeqCst);
-            let dirty = ACCOUNT_DIRTY.swap(false, Ordering::SeqCst);
-            if wake || dirty || checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            let generation = ACCOUNT_GEN.load(Ordering::SeqCst);
+            if wake || seen != Some(generation) || (enabled && checked.elapsed() >= IDLE) {
                 ready = load_account().is_some() && load_key().is_some();
-                checked = Some(Instant::now());
+                seen = Some(generation);
+                checked = Instant::now();
             }
             {
                 let mut v = view().lock();
                 v.enabled = enabled;
                 v.ready = ready;
             }
+            let mut every = POLL;
             if enabled && ready {
                 let watching = FOCUS.load(Ordering::SeqCst)
                     && app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false));
-                let every = if watching { POLL_FOCUS } else { POLL };
+                every = if watching { POLL_FOCUS } else { POLL };
                 if wake || last.elapsed() >= every {
                     last = Instant::now();
-                    sync_now(&app);
-                    pending_download = auto;
+                    sync_with(&app, watching);
+                    // Seulement s'il y a vraiment un clip à recevoir (ou une confirmation à renvoyer) : sinon,
+                    // rien à surveiller derrière un jeu jusqu'à la prochaine relève
+                    pending_download = auto && download_waiting();
                 }
                 // Réception automatique : jamais pendant qu'un jeu est au premier plan (téléchargement,
                 // empreinte, miniature) ; elle reprend dès que le jeu n'est plus devant.
@@ -1018,7 +1131,9 @@ pub fn start(app: AppHandle) {
                     start_next_download(&app);
                 }
             }
-            std::thread::sleep(Duration::from_millis(500));
+            // Jusqu'à la prochaine relève, ou chaque seconde si un clip attend qu'un jeu quitte le premier plan ;
+            // partage coupé : une minute (sauf si on sonne avant)
+            wait_bell(sleep_for(enabled && ready, every, last.elapsed(), pending_download));
         }
     });
 }
@@ -1044,18 +1159,55 @@ fn file_sha256(path: &Path, mut progress: impl FnMut(u64)) -> Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-/// Lecteur qui compte ce qui part (barre de progression pendant l'envoi d'un morceau).
-struct Counting<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// Morceau n (de 1 à `parts`) d'un fichier de `size` octets découpé par le guichet en morceaux de `part`
+/// octets : (début, longueur), même calcul que le guichet. None si sa réponse ne tombe pas juste (avant,
+/// un calcul qui passait sous zéro arrêtait Rewind en développement ou demandait une mémoire énorme).
+fn part_range(n: u64, parts: u64, part: u64, size: u64) -> Option<(u64, u64)> {
+    if n == 0 || n > parts {
+        return None;
+    }
+    let start = part.checked_mul(n - 1)?;
+    let len = if n < parts { part } else { size.checked_sub(start)? };
+    (start.checked_add(len)? <= size).then_some((start, len))
+}
+
+/// Empreinte SHA-256 de `len` octets du fichier à partir de `start`, lus en flux avec le tampon `buf`.
+fn part_sha256(file: &std::fs::File, start: u64, len: u64, buf: &mut [u8]) -> Result<String> {
+    let mut f = file;
+    f.seek(SeekFrom::Start(start))?;
+    let mut h = Sha256::new();
+    let mut left = len;
+    while left > 0 {
+        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        // Fichier devenu plus court : erreur, comme avant (read_exact)
+        f.read_exact(&mut buf[..n])?;
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(hex(&h.finalize()))
+}
+
+/// Corps d'un morceau, lu dans le fichier au fil de l'envoi : avant, chaque morceau (50 Mo) était copié en
+/// mémoire pendant tout son envoi (audit de performances du 2026-12-20). Compte ce qui part (barre de
+/// progression) et s'arrête pile à la longueur annoncée. Fichier devenu plus court : erreur tout de suite,
+/// sinon le guichet attendrait la fin du corps annoncé (Content-Length) jusqu'au délai d'attente.
+struct PartReader<R> {
+    inner: R,
+    left: u64,
     sent: Arc<AtomicU64>,
 }
 
-impl Read for Counting<'_> {
+impl<R: Read> Read for PartReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = buf.len().min(self.data.len() - self.pos).min(256 * 1024);
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let max = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
         self.sent.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -1179,7 +1331,7 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
                 if last.elapsed() > Duration::from_millis(250) {
                     last = Instant::now();
                     t.progress = 0.25 * p;
-                    set_transfer(&app, t.clone());
+                    set_progress(&app, &t);
                 }
             });
             if is_cancelled(&t.key, "") {
@@ -1192,13 +1344,13 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
             }
             t.stage.clear();
             t.progress = 0.25;
-            set_transfer(&app, t.clone());
+            set_progress(&app, &t);
             // 1) Empreinte (5 % de la barre)
             let sha = file_sha256(&path, |done| {
                 if last.elapsed() > Duration::from_millis(250) {
                     last = Instant::now();
                     t.progress = 0.25 + 0.05 * done as f64 / size.max(1) as f64;
-                    set_transfer(&app, t.clone());
+                    set_progress(&app, &t);
                 }
             })?;
             // 2) Déclaration au guichet (amitié, quotas)
@@ -1211,23 +1363,31 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
                 })),
             )?;
             let share_id = r["id"].as_str().ok_or_else(|| anyhow!("réponse sans identifiant"))?.to_string();
-            let part = r["part_size"].as_u64().unwrap_or(50 << 20) as usize;
-            let parts = r["parts"].as_u64().unwrap_or(1) as usize;
+            let part = r["part_size"].as_u64().unwrap_or(50 << 20);
+            let parts = r["parts"].as_u64().unwrap_or(1);
             t.share_id = share_id.clone();
-            set_transfer(&app, t.clone());
-            // 3) Morceaux (3 essais chacun)
-            let mut file = std::fs::File::open(&path)?;
+            set_progress(&app, &t);
+            // 3) Morceaux (3 essais chacun), lus en flux dans le fichier, qui reste ouvert jusqu'au bout : plus de
+            // morceau de 50 Mo en mémoire (audit de performances du 2026-12-20). Un nouvel essai relit le
+            // morceau depuis son début.
+            let file = std::fs::File::open(&path)?;
+            let mut buf = vec![0u8; 1 << 20];
             let mut sent_before = 0u64;
             for n in 1..=parts {
                 if is_cancelled(&t.key, &share_id) {
                     bail!("ami:cancelled");
                 }
-                let len = if n < parts { part } else { size as usize - part * (parts - 1) };
-                let mut chunk = vec![0u8; len];
-                file.read_exact(&mut chunk)?;
+                let (start, len) = part_range(n, parts, part, size).ok_or_else(|| anyhow!("découpage en morceaux incohérent ({parts} × {part} pour {size} octets)"))?;
+                // Empreinte du morceau : elle fait partie de la signature de la demande (calculée une fois par morceau)
+                let hash = part_sha256(&file, start, len, &mut buf)?;
+                let path_url = format!("/v1/shares/{share_id}/parts/{n}");
                 let mut attempt = 0;
                 loop {
                     attempt += 1;
+                    // Ce qui peut échouer passe AVANT le fil de progression : une erreur ici le laissait tourner
+                    // pour toujours (progression figée, annonces sans fin)
+                    let req = signed("PUT", &path_url, &hash)?.set("content-type", "application/octet-stream").set("content-length", &len.to_string());
+                    (&file).seek(SeekFrom::Start(start))?;
                     let counter = Arc::new(AtomicU64::new(0));
                     let done = Arc::new(AtomicBool::new(false));
                     // Progression pendant l'envoi du morceau
@@ -1236,14 +1396,11 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
                         while !d2.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(300));
                             t2.progress = 0.3 + 0.65 * (base + c2.load(Ordering::Relaxed)) as f64 / size.max(1) as f64;
-                            set_transfer(&a2, t2.clone());
+                            set_progress(&a2, &t2);
                         }
                     });
-                    let path_url = format!("/v1/shares/{share_id}/parts/{n}");
-                    let req = signed("PUT", &path_url, &hex(&Sha256::digest(&chunk)))?
-                        .set("content-type", "application/octet-stream")
-                        .set("content-length", &len.to_string());
-                    let res = req.send(Counting { data: &chunk, pos: 0, sent: Arc::clone(&counter) });
+                    let body = PartReader { inner: std::io::BufReader::with_capacity(256 * 1024, &file), left: len, sent: Arc::clone(&counter) };
+                    let res = req.send(body);
                     done.store(true, Ordering::Relaxed);
                     let _ = watcher.join();
                     match res {
@@ -1255,7 +1412,7 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
                         Err(e) => return Err(http_error(e)),
                     }
                 }
-                sent_before += len as u64;
+                sent_before += len;
             }
             // 4) Miniature (facultative)
             if let Ok(bytes) = std::fs::read(&clip.thumb)
@@ -1300,22 +1457,30 @@ pub fn send(app: &AppHandle, clip_id: &str, to: Vec<String>) -> Result<()> {
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+/// Prochain clip en attente : ni déjà reçu, ni en erreur.
+fn next_download() -> Option<Incoming> {
+    let v = view().lock();
+    let done: HashSet<&str> = v.received.iter().map(|r| r.share_id.as_str()).collect();
+    // Une erreur de réception n'est pas réessayée en boucle : seulement au clic
+    let failed: HashSet<&str> = v.transfers.iter().filter(|t| t.kind == "down" && t.state == "error").map(|t| t.share_id.as_str()).collect();
+    v.inbox.iter().find(|i| !done.contains(i.id.as_str()) && !failed.contains(i.id.as_str())).cloned()
+}
+
 /// Lance la réception du prochain clip en attente (un à la fois).
 fn start_next_download(app: &AppHandle) {
     retry_acks();
     if DOWNLOADING.load(Ordering::SeqCst) {
         return;
     }
-    let next = {
-        let v = view().lock();
-        let done: HashSet<&str> = v.received.iter().map(|r| r.share_id.as_str()).collect();
-        // Une erreur de réception n'est pas réessayée en boucle : seulement au clic
-        let failed: HashSet<&str> = v.transfers.iter().filter(|t| t.kind == "down" && t.state == "error").map(|t| t.share_id.as_str()).collect();
-        v.inbox.iter().find(|i| !done.contains(i.id.as_str()) && !failed.contains(i.id.as_str())).cloned()
-    };
-    if let Some(item) = next {
+    if let Some(item) = next_download() {
         download(app, item);
     }
+}
+
+/// start_next_download aurait-il quelque chose à faire ? (confirmation à renvoyer, ou clip à recevoir ;
+/// une réception déjà en cours relance elle-même une relève en finissant)
+fn download_waiting() -> bool {
+    pending_acks_path().is_file() || (!DOWNLOADING.load(Ordering::SeqCst) && next_download().is_some())
 }
 
 /// Réception au clic (aussi après une erreur).
@@ -1454,7 +1619,7 @@ fn receive(app: &AppHandle, item: &Incoming, t: &mut Transfer) -> Result<()> {
             if last.elapsed() > Duration::from_millis(300) {
                 last = Instant::now();
                 t.progress = 0.95 * done as f64 / item.size.max(1) as f64;
-                set_transfer(app, t.clone());
+                set_progress(app, t);
             }
         }
         out.flush()?;
@@ -1605,5 +1770,202 @@ mod tests {
         assert_eq!(clean_name("  Lucas\n ").unwrap(), "Lucas");
         assert!(clean_name("   ").is_err());
         assert_eq!(clean_name(&"x".repeat(40)).unwrap().len(), 24);
+    }
+
+    #[test]
+    fn decoupage_en_morceaux() {
+        const MO: u64 = 1 << 20;
+        // 120 Mo en morceaux de 50 Mo (le guichet annonce 3 morceaux) : 50 + 50 + 20, à la suite
+        let all: Vec<_> = (1..=3).map(|n| part_range(n, 3, 50 * MO, 120 * MO).unwrap()).collect();
+        assert_eq!(all, vec![(0, 50 * MO), (50 * MO, 50 * MO), (100 * MO, 20 * MO)]);
+        // Taille ronde, petit clip
+        assert_eq!(part_range(2, 2, 50 * MO, 100 * MO), Some((50 * MO, 50 * MO)));
+        assert_eq!(part_range(1, 1, 50 * MO, 1234), Some((0, 1234)));
+        // Réponse qui ne tombe pas juste, ou numéro hors limites : refusé (avant : calcul sous zéro)
+        assert_eq!(part_range(3, 3, 50 * MO, 90 * MO), None);
+        assert_eq!(part_range(1, 2, 50 * MO, 10 * MO), None);
+        assert_eq!(part_range(0, 3, 50 * MO, 120 * MO), None);
+        assert_eq!(part_range(4, 3, 50 * MO, 120 * MO), None);
+    }
+
+    #[test]
+    fn morceau_lu_en_flux() {
+        let path = std::env::temp_dir().join(format!("rewind-amis-morceaux-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (part, parts, size) = (128 * 1024u64, 3u64, data.len() as u64);
+        let mut total = 0;
+        for n in 1..=parts {
+            let (start, len) = part_range(n, parts, part, size).unwrap();
+            let slice = &data[start as usize..(start + len) as usize];
+            // Empreinte en flux = empreinte du morceau entier en mémoire (celle que signait l'ancienne version)
+            assert_eq!(part_sha256(&file, start, len, &mut buf).unwrap(), hex(&Sha256::digest(slice)));
+            // Corps envoyé : exactement le morceau (la lecture d'avance du tampon ne déborde pas), compté
+            (&file).seek(SeekFrom::Start(start)).unwrap();
+            let sent = Arc::new(AtomicU64::new(0));
+            let mut body = Vec::new();
+            let mut reader = PartReader { inner: std::io::BufReader::with_capacity(10_000, &file), left: len, sent: Arc::clone(&sent) };
+            reader.read_to_end(&mut body).unwrap();
+            assert_eq!(body, slice);
+            assert_eq!(sent.load(Ordering::Relaxed), len);
+            total += len;
+        }
+        assert_eq!(total, size);
+        // Fichier devenu plus court que prévu : erreur tout de suite, pas un corps incomplet
+        (&file).seek(SeekFrom::Start(size - 10)).unwrap();
+        let mut body = Vec::new();
+        let err = PartReader { inner: &file, left: 20, sent: Arc::new(AtomicU64::new(0)) }.read_to_end(&mut body).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(part_sha256(&file, size - 10, 20, &mut buf).is_err());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Faux guichet local (127.0.0.1, une seule demande) : renvoie les en-têtes reçus et le corps lu selon
+    /// Content-Length (None si le corps est arrivé incomplet).
+    fn faux_guichet() -> (u16, std::thread::JoinHandle<Option<(Vec<String>, Vec<u8>)>>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+            let mut reader = std::io::BufReader::new(stream.try_clone().ok()?);
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).ok()?;
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push(line.trim_end().to_ascii_lowercase());
+            }
+            let len: usize = headers.iter().find_map(|h| h.strip_prefix("content-length: "))?.parse().ok()?;
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).ok()?;
+            (&stream).write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}").ok()?;
+            Some((headers, body))
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn morceau_envoye_en_flux_avec_sa_longueur() {
+        let path = std::env::temp_dir().join(format!("rewind-amis-envoi-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+        // Morceau du milieu, envoyé comme le fait send() : longueur annoncée, corps lu dans le fichier
+        let (port, server) = faux_guichet();
+        let (start, len) = (50_000u64, 120_000u64);
+        (&file).seek(SeekFrom::Start(start)).unwrap();
+        let sent = Arc::new(AtomicU64::new(0));
+        let body = PartReader { inner: std::io::BufReader::with_capacity(256 * 1024, &file), left: len, sent: Arc::clone(&sent) };
+        let res = agent
+            .put(&format!("http://127.0.0.1:{port}/v1/shares/essai/parts/2"))
+            .set("content-type", "application/octet-stream")
+            .set("content-length", &len.to_string())
+            .send(body);
+        assert!(res.is_ok(), "{res:?}");
+        let (headers, got) = server.join().unwrap().expect("corps complet");
+        // Pas d'envoi « par morceaux » (chunked) : le guichet vérifie la longueur exacte de chaque morceau
+        assert!(headers.iter().any(|h| h == "content-length: 120000"), "{headers:?}");
+        assert!(!headers.iter().any(|h| h.starts_with("transfer-encoding")), "{headers:?}");
+        assert_eq!(got, &data[start as usize..(start + len) as usize]);
+        assert_eq!(sent.load(Ordering::Relaxed), len);
+        // Fichier plus court que la longueur annoncée : erreur tout de suite (pas d'attente du délai)
+        let (port, server) = faux_guichet();
+        (&file).seek(SeekFrom::Start(190_000)).unwrap();
+        let body = PartReader { inner: &file, left: 20_000, sent: Arc::new(AtomicU64::new(0)) };
+        let t = Instant::now();
+        let res = agent.put(&format!("http://127.0.0.1:{port}/v1/shares/essai/parts/3")).set("content-length", "20000").send(body);
+        assert!(matches!(res, Err(ureq::Error::Transport(_))), "{res:?}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(server.join().unwrap().is_none());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sonnette_du_fil_de_releve() {
+        // (aucun autre test ne sonne : les durées mesurées ici sont fiables)
+        wait_bell(Duration::ZERO);
+        // Personne ne sonne : le fil dort jusqu'au bout du délai
+        let t = Instant::now();
+        wait_bell(Duration::from_millis(200));
+        assert!(t.elapsed() >= Duration::from_millis(100), "{:?}", t.elapsed());
+        // Sonnée AVANT l'attente : rien n'est perdu, l'attente rend la main tout de suite
+        ring();
+        let t = Instant::now();
+        wait_bell(Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Sonnée par un autre fil pendant l'attente
+        let other = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            ring();
+        });
+        let t = Instant::now();
+        wait_bell(Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn sommeil_du_fil_de_releve() {
+        // Partage coupé ou pas de compte : une minute (avant : réveil toutes les 500 ms)
+        assert_eq!(sleep_for(false, POLL, Duration::ZERO, false), IDLE);
+        assert_eq!(sleep_for(false, POLL, Duration::ZERO, true), IDLE);
+        // Jusqu'à la prochaine relève : 2 min, ou 30 s sur la page Amis
+        assert_eq!(sleep_for(true, POLL, Duration::from_secs(30), false), Duration::from_secs(90));
+        assert_eq!(sleep_for(true, POLL_FOCUS, Duration::from_secs(10), false), Duration::from_secs(20));
+        // Relève en retard (plus longue que l'intervalle) : la suivante tout de suite, comme avant
+        assert_eq!(sleep_for(true, POLL_FOCUS, Duration::from_secs(45), false), Duration::ZERO);
+        // Clip qui attend qu'un jeu quitte le premier plan : chaque seconde
+        assert_eq!(sleep_for(true, POLL, Duration::ZERO, true), GAME_CHECK);
+    }
+
+    #[test]
+    fn cle_de_secours_dechiffree_une_seule_fois() {
+        // Écritures faites ici à la main, sans account_changed : ce test ne doit pas sonner (voir la sonnette)
+        let seal = |k: &SigningKey| std::fs::write(recovery_path(), dpapi(&k.to_bytes(), true).unwrap()).unwrap();
+        let bump = || ACCOUNT_GEN.fetch_add(1, Ordering::SeqCst);
+        let (key, other) = (SigningKey::from_bytes(&[9u8; 32]), SigningKey::from_bytes(&[10u8; 32]));
+        let acc = Account { id: "essai".into(), recovery: pubkey_b64(&key), ..Default::default() };
+        // Pas de compte, ou compte sans clé de secours : non, sans rien déchiffrer
+        assert!(!recovery_here(None));
+        assert!(!recovery_here(Some(&Account::default())));
+        seal(&key);
+        bump();
+        assert!(recovery_here(Some(&acc)));
+        // Fichier changé SANS l'annoncer : la réponse gardée sert encore (pas de nouveau déchiffrement)
+        seal(&other);
+        assert!(recovery_here(Some(&acc)));
+        // Changement annoncé (numéro du compte) : relu
+        bump();
+        assert!(!recovery_here(Some(&acc)));
+        // Compte dont la clé de secours a changé : relu aussi
+        let acc2 = Account { recovery: pubkey_b64(&other), ..acc.clone() };
+        assert!(recovery_here(Some(&acc2)));
+        let _ = std::fs::remove_file(recovery_path());
+        bump();
+        assert!(!recovery_here(Some(&acc2)));
+    }
+
+    #[test]
+    fn prochain_clip_a_recevoir() {
+        let item = |id: &str| Incoming { id: id.into(), ..Default::default() };
+        {
+            let mut v = view().lock();
+            v.inbox = vec![item("a"), item("b"), item("c")];
+            v.received = vec![Received { share_id: "a".into(), ..Default::default() }];
+            v.transfers = vec![Transfer { key: "down-b".into(), share_id: "b".into(), kind: "down".into(), state: "error".into(), ..Default::default() }];
+        }
+        // Déjà reçu (a), en erreur (b : réessayé seulement au clic) : le suivant est c
+        assert_eq!(next_download().map(|i| i.id).as_deref(), Some("c"));
+        view().lock().inbox.truncate(2);
+        assert!(next_download().is_none());
     }
 }

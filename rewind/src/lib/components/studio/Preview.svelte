@@ -4,7 +4,7 @@
   // Toutes les positions passent par model.ts : l'export (render.rs) reçoit exactement les mêmes.
   // Ce qu'on règle s'entend et se voit tout de suite : volumes (même au-dessus de 100 %), pistes séparées,
   // musique qui baisse, zones floutées, effets.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { Play, Pause, SkipBack, SkipForward, Maximize, Film, Sparkles, RotateCw, FileX } from "@lucide/svelte";
   import { app } from "$lib/state.svelte";
   import { activity } from "$lib/activity.svelte";
@@ -115,17 +115,32 @@
       if (drift > 0.015 && !el.seeking) el.currentTime = target;
     }
     // Couleur : mêmes formules que l'export (filtres CSS)
-    el.style.filter = colorCss(p);
+    setStyle(el, "filter", colorCss(p));
   }
   const colorCss = (p: Piece) => {
     const c = p.color;
     return c.b === 1 && c.c === 1 && c.s === 1 ? "" : `brightness(${c.b}) contrast(${c.c}) saturate(${c.s})`;
   };
+  // Styles posés à chaque image (audit de performances du 2026-12-20) : on n'écrit plus que ce qui change.
+  // Avant, reset() remettait l'opacité à « 0 » puis la lecture la remettait à « 1 » à CHAQUE image, même à
+  // l'arrêt : style recalculé et aperçu recomposé à la fréquence de l'écran. Les valeurs finales d'une image
+  // sont exactement les mêmes qu'avant ; seules les écritures inutiles disparaissent.
+  type StyleProp = "opacity" | "transform" | "transformOrigin" | "clipPath" | "zIndex" | "filter";
+  function setStyle(el: HTMLElement, prop: StyleProp, v: string) {
+    if (el.style[prop] !== v) el.style[prop] = v;
+  }
+  /** Apparence d'un lecteur à cette image, posée d'un coup */
+  type Look = { opacity: string; transform: string; clipPath: string; zIndex: string };
+  const HIDDEN: Look = { opacity: "0", transform: "", clipPath: "", zIndex: "1" };
+  const SHOWN: Look = { opacity: "1", transform: "", clipPath: "", zIndex: "1" };
+  function setLook(el: HTMLVideoElement, look: Look) {
+    setStyle(el, "opacity", look.opacity);
+    setStyle(el, "transform", look.transform);
+    setStyle(el, "clipPath", look.clipPath);
+    setStyle(el, "zIndex", look.zIndex);
+  }
   function reset(el: HTMLVideoElement) {
-    el.style.opacity = "0";
-    el.style.transform = "";
-    el.style.clipPath = "";
-    el.style.zIndex = "1";
+    setLook(el, HIDDEN);
   }
 
   /** Son d'un morceau : la vidéo elle-même (mixage), ou ses pistes séparées si leurs volumes sont réglés. */
@@ -249,40 +264,40 @@
       else if (!spare.el.paused) spare.el.pause();
     }
     const main = byIdx.get(kk)!;
-    if (flash) flash.style.opacity = "0";
+    let flashOpacity = "0";
     if (!overlap) {
-      reset(main.el);
-      main.el.style.opacity = "1";
+      setLook(main.el, SHOWN);
       pieceSound(main.el, kk, 1, t, play, liveStems);
     } else {
       const out = byIdx.get(kk - 1)!;
       const pr = Math.min(1, Math.max(0, (t - L.offsets[kk]) / L.trans[kk]));
       const type = pieces[kk - 1].transition;
-      reset(out.el);
-      reset(main.el);
-      main.el.style.zIndex = "2";
-      out.el.style.opacity = "1";
-      main.el.style.opacity = "1";
-      if (type === "fade") main.el.style.opacity = String(pr);
+      // Les deux lecteurs visibles, celui qui arrive au-dessus ; puis l'effet de la transition
+      const outLook: Look = { ...SHOWN };
+      const inLook: Look = { ...SHOWN, zIndex: "2" };
+      if (type === "fade") inLook.opacity = String(pr);
       else if (type === "black") {
-        out.el.style.opacity = String(pr < 0.5 ? 1 - pr * 2 : 0);
-        main.el.style.opacity = String(pr < 0.5 ? 0 : pr * 2 - 1);
+        outLook.opacity = String(pr < 0.5 ? 1 - pr * 2 : 0);
+        inLook.opacity = String(pr < 0.5 ? 0 : pr * 2 - 1);
       } else if (type === "white") {
-        out.el.style.opacity = pr < 0.5 ? "1" : "0";
-        main.el.style.opacity = pr < 0.5 ? "0" : "1";
-        if (flash) flash.style.opacity = String(1 - Math.abs(pr * 2 - 1));
+        outLook.opacity = pr < 0.5 ? "1" : "0";
+        inLook.opacity = pr < 0.5 ? "0" : "1";
+        flashOpacity = String(1 - Math.abs(pr * 2 - 1));
       } else if (type === "zoom") {
-        out.el.style.transform = `scale(${1 + pr * 1.6})`;
-        main.el.style.opacity = String(pr);
+        outLook.transform = `scale(${1 + pr * 1.6})`;
+        inLook.opacity = String(pr);
       } else if (type === "slide") {
-        out.el.style.transform = `translateX(${-pr * 100}%)`;
-        main.el.style.transform = `translateX(${(1 - pr) * 100}%)`;
-      } else if (type === "wipe") main.el.style.clipPath = `inset(0 0 0 ${(1 - pr) * 100}%)`;
-      else main.el.style.opacity = String(pr);
+        outLook.transform = `translateX(${-pr * 100}%)`;
+        inLook.transform = `translateX(${(1 - pr) * 100}%)`;
+      } else if (type === "wipe") inLook.clipPath = `inset(0 0 0 ${(1 - pr) * 100}%)`;
+      else inLook.opacity = String(pr);
+      setLook(out.el, outLook);
+      setLook(main.el, inLook);
       // Son croisé, comme acrossfade à l'export
       pieceSound(out.el, kk - 1, 1 - pr, t, play, liveStems);
       pieceSound(main.el, kk, pr, t, play, liveStems);
     }
+    if (flash) setStyle(flash, "opacity", flashOpacity);
     stopStems(liveStems);
     // Zoom animé du morceau affiché (même courbe que l'export)
     let zoom = { z: 1, x: 0.5, y: 0.5 };
@@ -294,15 +309,15 @@
       if (p.zoom.length || punch > 1.0005) {
         zoom = p.zoom.length ? { z: kfValue(p.zoom, "z", lt, 1), x: kfValue(p.zoom, "x", lt, 0.5), y: kfValue(p.zoom, "y", lt, 0.5) } : zoom;
         zoom = { ...zoom, z: zoom.z * punch };
-        zoomBox.style.transformOrigin = `${zoom.x * 100}% ${zoom.y * 100}%`;
-        zoomBox.style.transform = zoom.z > 1.001 ? `scale(${zoom.z})` : "";
-      } else zoomBox.style.transform = "";
+        setStyle(zoomBox, "transformOrigin", `${zoom.x * 100}% ${zoom.y * 100}%`);
+        setStyle(zoomBox, "transform", zoom.z > 1.001 ? `scale(${zoom.z})` : "");
+      } else setStyle(zoomBox, "transform", "");
     }
-    // Fond flou d'un format vertical ou carré
+    // Fond flou d'un format vertical ou carré : redessiné seulement si l'image de la vidéo change (voir mustDraw)
     if (P.fit === "blur" && P.format !== "16:9" && blurCanvas && main.el.readyState >= 2) {
       const ctx = blurCanvas.getContext("2d");
       const vw = main.el.videoWidth, vh = main.el.videoHeight;
-      if (ctx && vw && vh) {
+      if (ctx && vw && vh && mustDraw(blurCanvas, main.el, `${t}|${blurCanvas.width}x${blurCanvas.height}|${videoKey(main.el)}`)) {
         const cw = blurCanvas.width, ch = blurCanvas.height;
         const scale = Math.max(cw / vw, ch / vh);
         const sw = cw / scale, sh = ch / scale;
@@ -323,7 +338,30 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Zones floutées : l'image sous la zone est redessinée floutée (ou pixelisée) à chaque image,
+  // Canvas redessinés seulement quand ce qu'ils montrent change (audit de performances du 2026-12-20).
+  // La boucle redessinait le fond flou et les zones floutées à chaque rafraîchissement de l'écran, même à
+  // l'arrêt : l'aperçu était recomposé en permanence. Chaque canvas garde la clé de son dernier dessin
+  // (instant, tailles, réglages du calque, image de la vidéo). Après un changement, on redessine encore
+  // AFTER images comme avant : l'image décodée peut arriver un peu après la fin d'un saut, et le fond flou
+  // (dessiné sans effacer, ses bords se cumulent d'une image à l'autre) a le temps de prendre son aspect final.
+  // ---------------------------------------------------------------------------
+  const AFTER = 60;
+  const lastDraw = new WeakMap<HTMLCanvasElement, { key: string; el: HTMLVideoElement | null; left: number }>();
+  function mustDraw(c: HTMLCanvasElement, el: HTMLVideoElement | null, key: string): boolean {
+    const m = lastDraw.get(c);
+    if (!m || m.key !== key || m.el !== el) {
+      lastDraw.set(c, { key, el, left: AFTER });
+      return true;
+    }
+    if (m.left <= 0) return false;
+    m.left--;
+    return true;
+  }
+  /** Ce qui décide de l'image affichée par une vidéo : fichier, taille, position, saut en cours, chargement */
+  const videoKey = (el: HTMLVideoElement) => `${el.currentSrc}|${el.videoWidth}x${el.videoHeight}|${el.currentTime}|${el.seeking}|${el.readyState}`;
+
+  // ---------------------------------------------------------------------------
+  // Zones floutées : l'image sous la zone est redessinée floutée (ou pixelisée) quand elle change,
   // comme l'export (crop + boxblur, ou réduction puis agrandissement sans lissage).
   // ---------------------------------------------------------------------------
   let tiny: HTMLCanvasElement | null = null;
@@ -336,10 +374,14 @@
     const el = src?.el;
     const vw = el?.videoWidth ?? 0, vh = el?.videoHeight ?? 0;
     const cover = P.fit === "crop" && P.format !== "16:9";
+    // Image sous les zones : vidéo affichée, zoom du moment, couleurs du morceau
+    const under = el && src ? `${videoKey(el)}|${src.zoom.z},${src.zoom.x},${src.zoom.y}|${colorCss(src.piece)}` : "-";
     for (const c of cvs) {
       const l = studio.findLayer(c.dataset.blur!) as BlurLayer | null;
       if (!l || l.kind !== "blur") continue;
       const st = layerState(l, t - l.at);
+      // Même instant, même cadre, mêmes réglages de la zone et même image dessous : le dessin reste tel quel
+      if (!mustDraw(c, el ?? null, `${t}|${fw}x${fh}|${c.width}x${c.height}|${cover}|${l.mode}|${l.strength}|${l.w}x${l.h}|${st.x},${st.y}|${under}`)) continue;
       const bw = Math.max(2, Math.round(l.w * fw)), bh = Math.max(2, Math.round(l.h * fh));
       if (c.width !== bw || c.height !== bh) {
         c.width = bw;
@@ -560,12 +602,28 @@
   const selState = $derived(sel ? layerState(sel, studio.t - sel.at) : null);
   const selActive = $derived(!!sel && sel.kind !== "fx" && studio.t >= sel.at - 1e-3 && studio.t < sel.at + sel.dur);
   let selBox = $state<{ w: number; h: number }>({ w: 0, h: 0 });
+  // Calque choisi affiché dans l'aperçu (son élément existe) : ne change que s'il apparaît, s'il disparaît
+  // ou si on en choisit un autre, pas à chaque image
+  const selShown = $derived(sel && visible.some((v) => v.l.uid === sel.uid) ? sel.uid : "");
   $effect(() => {
-    // Taille affichée du calque choisi (mesurée dans l'aperçu)
-    void studio.t, sel, fw, fh;
-    if (!sel || !frameEl) return;
-    const el = frameEl.querySelector<HTMLElement>(`[data-layer="${sel.uid}"]`);
-    if (el) selBox = { w: el.offsetWidth, h: el.offsetHeight };
+    // Taille affichée du calque choisi (mesurée dans l'aperçu). Audit de performances du 2026-12-20 : avant,
+    // querySelector + offsetWidth/offsetHeight à CHAQUE image de la lecture forçaient une mise en page au
+    // milieu de l'image. Mesurée maintenant quand le calque apparaît, puis à chaque changement de taille
+    // (ResizeObserver : appelé après la mise en page, avant l'affichage, donc le cadre suit dans la même image,
+    // animations de taille comprises). Même mesure qu'avant (offsetWidth/offsetHeight).
+    const uid = selShown;
+    if (!uid || !frameEl) return;
+    const el = frameEl.querySelector<HTMLElement>(`[data-layer="${uid}"]`);
+    if (!el) return;
+    const measure = () => {
+      const w = el.offsetWidth, h = el.offsetHeight;
+      const cur = untrack(() => selBox);
+      if (cur.w !== w || cur.h !== h) selBox = { w, h };
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
   });
 
   type Drag = { mode: "move" | "scale" | "rot" | "w" | "h" | "keys" | "keysScale"; x0: number; y0: number; v: Record<string, number> };

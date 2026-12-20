@@ -40,8 +40,10 @@ pub struct Cs2Live {
     pub spectating: bool,
     pub token_mismatch: bool,
     pub kills: i64,
-    #[serde(skip)]
-    pub last_raw: String,
+    // Plus de copie du dernier message (`last_raw`, jusqu'à 30 000 caractères recopiés ~10 fois par
+    // seconde pendant une partie, réécrits dans cs2-dernier-message.json toutes les 5 s sans que rien ne
+    // les relise) : audit de performances du 2026-12-20. Le dernier message reçu est la dernière ligne
+    // du journal du jour (`cs2-journal\AAAA-MM-JJ.jsonl`, voir `Journal`).
 }
 
 /// Demande de clip automatique envoyée au moteur.
@@ -254,7 +256,6 @@ impl Cs2 {
             l.round_phase = s(&v["round"]["phase"]);
             l.spectating = !v["player"].is_null() && s(&v["provider"]["steamid"]) != s(&v["player"]["steamid"]);
             l.kills = i(&v["player"]["match_stats"]["kills"]);
-            l.last_raw = body.chars().take(30_000).collect();
         }
 
         // Comme Medal : un message sans carte n'est utile que s'il annonce le menu principal,
@@ -826,8 +827,60 @@ pub fn clip_title(moments: &[Moment], multi: &str) -> String {
 // Installation du fichier GSI dans CS2
 // ---------------------------------------------------------------------------
 
-/// Dossiers `…\game\csgo\cfg` de toutes les installations de CS2 trouvées.
+/// Installations trouvées à la dernière recherche (audit de performances du 2026-12-20). La page CS2
+/// les redemande toutes les 2 s ; avant, chaque demande relisait le registre de Steam et
+/// libraryfolders.vdf puis sondait 24 lettres de lecteur × 4 dossiers (un lecteur réseau déconnecté
+/// pouvait bloquer chaque sondage plusieurs secondes). Nouvelle recherche quand la liste est vide (CS2
+/// pas encore installé) et par le bouton « Réinstaller le lien » de la page CS2 (`refresh_cfg_dirs`).
+static CFG_DIRS: parking_lot::Mutex<Option<Vec<PathBuf>>> = parking_lot::Mutex::new(None);
+
+/// Dossiers `…\game\csgo\cfg` de toutes les installations de CS2 trouvées (gardés en mémoire).
 pub fn cs2_cfg_dirs() -> Vec<PathBuf> {
+    cached_dirs(&CFG_DIRS, || search_cfg_dirs(&probe_drives()))
+}
+
+/// Nouvelle recherche des installations de CS2 (bouton « Réinstaller le lien ») : remplace la liste gardée.
+pub fn refresh_cfg_dirs() -> Vec<PathBuf> {
+    let dirs = search_cfg_dirs(&probe_drives());
+    *CFG_DIRS.lock() = Some(dirs.clone());
+    dirs
+}
+
+/// Liste gardée si elle contient au moins un dossier, sinon nouvelle recherche (gardée à son tour).
+/// La recherche se fait sans tenir le verrou : elle peut toucher le disque.
+fn cached_dirs(cache: &parking_lot::Mutex<Option<Vec<PathBuf>>>, search: impl FnOnce() -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let known = cache.lock().clone();
+    match known {
+        Some(dirs) if !dirs.is_empty() => dirs,
+        _ => {
+            let dirs = search();
+            *cache.lock() = Some(dirs.clone());
+            dirs
+        }
+    }
+}
+
+/// Lettres des disques internes et amovibles (C à Z), comme `medal::drives` : jamais les lecteurs
+/// réseau ni les lecteurs de CD (lents, ou boîte « insérez un disque »). Une bibliothèque Steam sur un
+/// lecteur réseau reste trouvée par libraryfolders.vdf.
+fn probe_drives() -> Vec<char> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // SAFETY : simple lecture du masque des lecteurs
+    let mask = unsafe { GetLogicalDrives() };
+    (b'C'..=b'Z')
+        .filter(|l| mask & (1u32 << (l - b'A')) != 0)
+        .filter(|l| {
+            let root: Vec<u16> = format!("{}:\\", *l as char).encode_utf16().chain(Some(0)).collect();
+            // SAFETY : chaîne terminée par 0 ; 2 = amovible, 3 = disque fixe
+            matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3)
+        })
+        .map(|l| l as char)
+        .collect()
+}
+
+/// Recherche complète : dossier de Steam, bibliothèques de libraryfolders.vdf, puis emplacements
+/// habituels sur les lettres `drives`.
+fn search_cfg_dirs(drives: &[char]) -> Vec<PathBuf> {
     let mut libraries: Vec<PathBuf> = Vec::new();
     let steam = steam_path();
     if let Some(steam) = &steam {
@@ -841,9 +894,9 @@ pub fn cs2_cfg_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    for drive in b'C'..=b'Z' {
+    for drive in drives {
         for name in ["SteamLibrary", "Steam", "Program Files (x86)\\Steam", "Games\\Steam"] {
-            libraries.push(PathBuf::from(format!("{}:\\{name}", drive as char)));
+            libraries.push(PathBuf::from(format!("{drive}:\\{name}")));
         }
     }
     let mut out: Vec<PathBuf> = Vec::new();
@@ -1030,6 +1083,55 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let old = text.lines().find(|l| l.contains("SteamPath")).and_then(|l| l.split("REG_SZ").nth(1)).map(|v| PathBuf::from(v.trim().replace('/', "\\")));
         assert_eq!(steam_path(), old);
+    }
+
+    /// Installations de CS2 gardées en mémoire (audit de performances du 2026-12-20) : une seule
+    /// recherche tant que la liste n'est pas vide ; une liste vide (CS2 pas encore installé) est recherchée
+    /// de nouveau à chaque demande.
+    #[test]
+    fn installations_cs2_gardees_en_memoire() {
+        let cache = parking_lot::Mutex::new(None);
+        let searches = std::cell::Cell::new(0);
+        let found = || {
+            searches.set(searches.get() + 1);
+            vec![PathBuf::from(r"D:\SteamLibrary\cfg")]
+        };
+        assert_eq!(cached_dirs(&cache, found), vec![PathBuf::from(r"D:\SteamLibrary\cfg")]);
+        assert_eq!(cached_dirs(&cache, found).len(), 1);
+        assert_eq!(cached_dirs(&cache, found).len(), 1);
+        assert_eq!(searches.get(), 1, "une seule recherche");
+        let nothing = || {
+            searches.set(searches.get() + 1);
+            Vec::new()
+        };
+        let cache = parking_lot::Mutex::new(None);
+        assert!(cached_dirs(&cache, nothing).is_empty());
+        assert!(cached_dirs(&cache, nothing).is_empty());
+        assert_eq!(searches.get(), 3, "liste vide : nouvelle recherche à chaque fois");
+        // Trouvé plus tard (CS2 installé pendant que Rewind tourne) : gardé dès lors
+        assert_eq!(cached_dirs(&cache, found).len(), 1);
+        assert_eq!(cached_dirs(&cache, nothing).len(), 1);
+        assert_eq!(searches.get(), 4);
+    }
+
+    /// Lecteurs sondés : seulement les disques internes et amovibles, dont le disque système.
+    #[test]
+    fn recherche_cs2_sans_lecteurs_reseau() {
+        let drives = probe_drives();
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        assert!(drives.iter().any(|d| system.starts_with(*d)), "le disque système {system} doit être sondé : {drives:?}");
+    }
+
+    /// Sur ce PC, exactement les mêmes installations qu'en sondant toutes les lettres de C à Z (ancienne
+    /// recherche). À lancer à la main (`cargo test --lib -- --ignored recherche_cs2_comme_avant`) : il sonde
+    /// aussi les lecteurs réseau, qui peuvent faire attendre plusieurs secondes s'ils sont déconnectés, et
+    /// son résultat dépend des disques du PC (il ne doit pas bloquer `npm run release`).
+    #[test]
+    #[ignore]
+    fn recherche_cs2_comme_avant() {
+        let drives = probe_drives();
+        let all: Vec<char> = ('C'..='Z').collect();
+        assert_eq!(search_cfg_dirs(&drives), search_cfg_dirs(&all), "lettres sondées : {drives:?}");
     }
 
     use super::*;

@@ -4,14 +4,15 @@
 use crate::util::OutputTimeout;
 use crate::{ffmpeg, util};
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
 };
 
-#[derive(Clone, Debug, Serialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct MediaInfo {
     pub duration: f64,
     pub width: u32,
@@ -81,10 +82,83 @@ pub(crate) fn prune(dir: &Path, max: usize) {
     }
 }
 
+/// Infos déjà lues, gardées en mémoire par fichier. À l'ouverture du Studio, l'interface demande pour chaque
+/// clip les infos, puis les vignettes et les pistes séparées : chacune relançait FFprobe, même quand tout était
+/// déjà en cache (2 à 3 FFprobe par clip, 1,5 à 2,5 s avant les vignettes pour 20 clips ; audit de performances
+/// du 2026-12-20). Les infos sont aussi gardées sur le disque (dossier `cache/info`) : après un redémarrage de
+/// Rewind, un clip déjà vu ne relance plus FFprobe du tout.
+static INFOS: Mutex<Vec<(String, MediaInfo)>> = Mutex::new(Vec::new());
+
+/// Version du format des infos gardées sur le disque (change = infos relues par FFprobe).
+const INFO_VERSION: u32 = 1;
+
+/// Clé des infos : chemin + taille + date de modification à la nanoseconde (même clé que `ffmpeg::PROBES`).
+/// Plus fine que `cache_key` (à la seconde) : un fichier réécrit dans la même seconde est relu.
+fn info_key(path: &Path) -> Option<String> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}|{}|{t}", path.to_string_lossy().to_lowercase(), m.len()))
+}
+
+/// Empreinte FNV-1a 64 bits en hexadécimal (nom de fichier de cache).
+fn fnv_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn remember_info(key: &str, info: &MediaInfo) {
+    let mut c = INFOS.lock();
+    if let Some(e) = c.iter_mut().find(|e| e.0 == key) {
+        e.1 = info.clone();
+        return;
+    }
+    if c.len() >= 256 {
+        c.remove(0);
+    }
+    c.push((key.to_string(), info.clone()));
+}
+
+/// Infos d'un fichier (durée, taille d'image, cadence, pistes son). FFprobe n'est lancé que pour un fichier
+/// jamais vu (ou modifié depuis) : sinon, réponse tirée de la mémoire, puis du disque.
 pub fn info(path: &Path) -> Result<MediaInfo> {
     if !path.is_file() {
         bail!("Fichier introuvable : {}", path.display());
     }
+    let Some(key) = info_key(path) else { return probe(path) };
+    if let Some(i) = INFOS.lock().iter().find(|e| e.0 == key).map(|e| e.1.clone()) {
+        return Ok(i);
+    }
+    let dir = cache_dir("info");
+    let disk = dir.join(format!("{}-v{INFO_VERSION}.json", fnv_hex(&key)));
+    if let Ok(text) = std::fs::read_to_string(&disk)
+        && let Ok(i) = serde_json::from_str::<MediaInfo>(&text)
+    {
+        remember_info(&key, &i);
+        return Ok(i);
+    }
+    let i = probe(path)?;
+    // Une lecture ratée (fichier illisible, FFprobe en erreur : aucune piste) n'est jamais gardée : elle est
+    // retentée au prochain appel, comme avant
+    if i.width > 0 || !i.tracks.is_empty() {
+        remember_info(&key, &i);
+        if let Ok(text) = serde_json::to_string(&i) {
+            // Écrit à côté puis renommé : un fichier à moitié écrit n'est jamais lu
+            let tmp = dir.join(format!("{}-v{INFO_VERSION}.{}.tmp", fnv_hex(&key), crate::library::new_id()));
+            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &disk).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        prune(&dir, 2000);
+    }
+    Ok(i)
+}
+
+/// Lecture des infos par FFprobe (sans cache).
+fn probe(path: &Path) -> Result<MediaInfo> {
     let tools = ffmpeg::tools()?;
     let out = util::command(&tools.ffprobe)
         .args([
@@ -176,32 +250,53 @@ pub fn stems(path: &Path) -> Result<Vec<String>> {
     }
     let dir = cache_dir("stems");
     let key = cache_key(path);
-    let tools = ffmpeg::tools()?;
-    let mut out = Vec::new();
-    for k in 1..info.tracks.len() {
-        let file = dir.join(format!("{key}_{k}.m4a"));
-        if !file.is_file() {
-            let tmp = dir.join(format!("{key}_{k}.tmp.m4a"));
-            let run = |copy: bool| {
-                let mut cmd = util::command(&tools.ffmpeg);
-                cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path);
-                cmd.args(["-vn", "-map", &format!("0:a:{k}")]);
-                if copy {
-                    cmd.args(["-c:a", "copy"]);
-                } else {
-                    cmd.args(["-c:a", "aac", "-b:a", "160k"]);
-                }
-                cmd.arg(&tmp).stdin(Stdio::null()).output_timeout(std::time::Duration::from_secs(300))
-            };
-            // Copie directe ; si le codec ne rentre pas dans un .m4a, ré-encodage en AAC
-            let ok = run(true).map(|o| o.status.success()).unwrap_or(false) && tmp.is_file();
-            if !ok {
-                ffmpeg::checked(run(false)?, "Pistes son")?;
+    let file = |k: usize| dir.join(format!("{key}_{k}.m4a"));
+    let tmp = |k: usize| dir.join(format!("{key}_{k}.tmp.m4a"));
+    let missing: Vec<usize> = (1..info.tracks.len()).filter(|&k| !file(k).is_file()).collect();
+    if !missing.is_empty() {
+        let tools = ffmpeg::tools()?;
+        let timeout = std::time::Duration::from_secs(300);
+        // Toutes les pistes manquantes en UNE lecture du fichier (un FFmpeg, une sortie par piste ; audit de
+        // performances du 2026-12-20) : avant, un FFmpeg par piste relisait tout le fichier (session de 30 min
+        // et 3 pistes : 3 à 6 Go lus). Mêmes options par sortie qu'avant : mêmes fichiers.
+        let grouped = missing.len() > 1 && {
+            let mut cmd = util::command(&tools.ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path);
+            for &k in &missing {
+                cmd.args(["-vn", "-map", &format!("0:a:{k}"), "-c:a", "copy"]).arg(tmp(k));
             }
-            std::fs::rename(&tmp, &file)?;
+            match cmd.stdin(Stdio::null()).output_timeout(timeout) {
+                Ok(o) => o.status.success() && missing.iter().all(|&k| tmp(k).is_file()),
+                // Bloqué 5 min sur une simple copie du son : relancer piste par piste (jusqu'à 2 × 5 min par piste)
+                // garderait l'aperçu en attente encore plus longtemps ; l'erreur remonte (l'interface réessaie plus tard)
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(e).context("Pistes son"),
+                Err(_) => false,
+            }
+        };
+        for &k in &missing {
+            if !grouped {
+                // Piste par piste (une seule piste manquante, ou la commande groupée a échoué : une piste dont le
+                // codec ne rentre pas dans un .m4a) : copie directe, sinon ré-encodage en AAC de cette piste seulement
+                let run = |copy: bool| {
+                    let mut cmd = util::command(&tools.ffmpeg);
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path);
+                    cmd.args(["-vn", "-map", &format!("0:a:{k}")]);
+                    if copy {
+                        cmd.args(["-c:a", "copy"]);
+                    } else {
+                        cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+                    }
+                    cmd.arg(tmp(k)).stdin(Stdio::null()).output_timeout(timeout)
+                };
+                let ok = run(true).map(|o| o.status.success()).unwrap_or(false) && tmp(k).is_file();
+                if !ok {
+                    ffmpeg::checked(run(false)?, "Pistes son")?;
+                }
+            }
+            std::fs::rename(tmp(k), file(k))?;
         }
-        out.push(file.to_string_lossy().to_string());
     }
+    let out = (1..info.tracks.len()).map(|k| file(k).to_string_lossy().to_string()).collect();
     prune(&dir, 300);
     Ok(out)
 }
@@ -253,4 +348,37 @@ pub fn waveform(path: &Path) -> Result<Waveform> {
     let _ = std::fs::write(&cached, &peaks);
     prune(&dir, 600);
     Ok(Waveform { rate: WAVE_RATE, peaks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infos_gardees_puis_relues_si_le_fichier_change() {
+        // Audit de performances du 2026-12-20 : infos tirées de la mémoire puis du disque, sans FFprobe ; un fichier
+        // modifié (taille ou date) n'est jamais servi avec ses anciennes infos
+        let dir = std::env::temp_dir().join(format!("rewind-test-infos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        std::fs::write(&clip, b"pas une vraie video").unwrap();
+        let known = MediaInfo { duration: 12.345678901, width: 1920, height: 1080, fps: 59.94, tracks: vec!["Mixage".into(), "Micro".into()] };
+        let key = info_key(&clip).unwrap();
+        let disk = cache_dir("info").join(format!("{}-v{INFO_VERSION}.json", fnv_hex(&key)));
+        std::fs::write(&disk, serde_json::to_string(&known).unwrap()).unwrap();
+        // Disque (FFprobe ne trouverait rien dans ce faux fichier : la réponse vient bien du cache), valeurs exactes
+        assert_eq!(info(&clip).unwrap(), known);
+        // Mémoire : le fichier du disque n'est plus nécessaire
+        std::fs::remove_file(&disk).unwrap();
+        assert_eq!(info(&clip).unwrap(), known);
+        // Fichier modifié : nouvelle clé, anciennes infos jamais servies (FFprobe absent ou sans piste : erreur ou vide)
+        std::fs::write(&clip, b"autre contenu, autre taille").unwrap();
+        assert_ne!(info(&clip).ok(), Some(known.clone()));
+        // Une lecture sans piste n'est pas gardée sur le disque
+        let key2 = info_key(&clip).unwrap();
+        assert!(!cache_dir("info").join(format!("{}-v{INFO_VERSION}.json", fnv_hex(&key2))).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Fichier introuvable : erreur, comme avant
+        assert!(info(&dir.join("absent.mp4")).is_err());
+    }
 }

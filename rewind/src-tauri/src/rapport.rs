@@ -438,7 +438,17 @@ pub fn build(live: Live) -> Report {
     let _ = writeln!(body, "{}", live.status);
     // Moteur de touches (Raw Input) : raccourcis et touches à l'écran
     let alive = crate::inputs::ALIVE.load(std::sync::atomic::Ordering::Relaxed);
-    let _ = writeln!(body, "Moteur de touches : {}", if alive { "reçoit le clavier et la souris" } else { "aucune touche reçue depuis le démarrage" });
+    // Depuis l'audit de performances du 2026-12-20, la souris n'est écoutée que pour les touches à l'écran
+    // ou un raccourci souris (voir inputs.rs)
+    let _ = writeln!(
+        body,
+        "Moteur de touches : {}",
+        if alive {
+            "reçoit le clavier (la souris seulement pour les touches à l'écran ou un raccourci souris)"
+        } else {
+            "aucun appui clavier depuis le démarrage (normal si aucune touche n'a encore été pressée)"
+        }
+    );
     let _ = writeln!(
         body,
         "Commande vocale : {}",

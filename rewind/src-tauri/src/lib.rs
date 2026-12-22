@@ -1740,6 +1740,7 @@ async fn get_hardware() -> Hardware {
             .filter(|e| {
                 let l = e.to_ascii_lowercase();
                 l.ends_with(".exe")
+                    && !util::is_private_app(&l)
                     && !matches!(
                         l.as_str(),
                         "svchost.exe" | "conhost.exe" | "csrss.exe" | "dwm.exe" | "lsass.exe" | "services.exe"

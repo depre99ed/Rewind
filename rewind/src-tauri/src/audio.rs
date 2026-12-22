@@ -16,11 +16,12 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
     time::{Duration, Instant},
 };
-use wasapi::{AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use wasapi::{AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, SessionState, StreamMode, WaveFormat};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::PIPE_ACCESS_OUTBOUND,
@@ -35,6 +36,11 @@ const PACKET: Duration = Duration::from_millis(10);
 const BYTES: usize = RATE as usize / 100 * 2 * 4; // 10 ms stéréo f32
 /// Les fils audio vérifient leur source (appli lancée, jeu, sortie par défaut…) toutes les 2 s.
 const CHECK: Duration = Duration::from_secs(2);
+
+/// Messagerie privée ouverte ou fermée : regardé plus souvent, son son ne doit pas avoir le temps d'entrer.
+const WATCH: Duration = Duration::from_millis(500);
+/// Les deux captures tournent ensemble ce temps-là avant le passage de l'une à l'autre (la nouvelle se remplit).
+const OVERLAP: Duration = Duration::from_millis(100);
 
 /// Prochain contrôle des sources, sur une grille commune à tous les fils audio (toutes les 2 s depuis le premier
 /// appel) : ils regardent la liste des processus au même moment et partagent la même photo
@@ -145,6 +151,7 @@ impl Inputs {
             apps: admitted.iter().zip(&actives).filter(|(s, _)| s.kind == "app").map(|(s, a)| (s.app.clone(), Arc::clone(a))).collect(),
             game_track: admitted.iter().any(|s| s.kind == "game"),
             game_live: Arc::new(AtomicU32::new(0)),
+            private: Vec::new(),
         };
         for (index, source) in admitted.into_iter().enumerate() {
             let name = format!(r"\\.\pipe\rewind-audio-{stamp}-{index}");
@@ -173,7 +180,7 @@ impl Inputs {
             let src = source.clone();
             let split = split.clone();
             thread::Builder::new().name(format!("audio {}", source.label)).spawn(move || {
-                if let Err(e) = pipe.run(&src, &split, &stop, &muted, &worker_level, &worker_active) {
+                if let Err(e) = pipe.run(&src, split, &stop, &muted, &worker_level, &worker_active) {
                     log::warn!("audio {} : {e:#}", src.label);
                 }
             })?;
@@ -200,6 +207,9 @@ struct Split {
     /// Jeu dont la piste « Jeu » reçoit vraiment le son (0 = aucun) : « Son du PC » ne l'enlève
     /// qu'à cette condition, pour ne jamais perdre le son du jeu si sa capture échoue.
     game_live: Arc<AtomicU32>,
+    /// Processus qui font le son des messageries privées ouvertes (`util::private_pids`), jamais enregistrés.
+    /// Tenu à jour par la piste « Son du PC » elle-même.
+    private: Vec<u32>,
 }
 
 impl Split {
@@ -208,9 +218,13 @@ impl Split {
         self.apps.iter().filter(|(_, a)| a.load(Ordering::Relaxed)).map(|(e, _)| e.as_str()).collect()
     }
 
-    /// Ancien fonctionnement de « Son du PC » : toute la sortie, sauf la première application à piste propre.
-    fn first_app(&self) -> Option<&str> {
-        self.live_apps().first().copied()
+    /// « Son du PC » en une seule capture : toute la sortie, sauf ce processus (messagerie privée ouverte, ou
+    /// première application à piste propre).
+    fn excluded(&self, source: &AudioSource) -> Option<u32> {
+        if source.kind != "system" || !source.device.is_empty() {
+            return None;
+        }
+        self.private.first().copied().or_else(|| self.live_apps().first().and_then(|a| util::root_process(a)))
     }
 
     /// Jeu à retirer de « Son du PC » (0 = aucun).
@@ -219,13 +233,13 @@ impl Split {
     }
 
     /// « Son du PC » doit-il être la somme des applis (sans le jeu ni les pistes propres) ? Oui dès que
-    /// Windows ne sait pas faire l'exclusion en une capture : jeu capté, deux applis ou plus, ou sortie
-    /// choisie à la main (la capture d'un périphérique précis ne sait rien exclure).
+    /// Windows ne sait pas faire l'exclusion en une capture : jeu capté, deux applis ou plus à écarter
+    /// (pistes propres et messageries privées), ou sortie choisie à la main (la capture d'un périphérique précis ne sait rien exclure).
     fn others_for(&self, source: &AudioSource) -> Option<u32> {
         if source.kind != "system" {
             return None;
         }
-        let apps = self.live_apps().len();
+        let apps = self.live_apps().len() + self.private.len();
         let game = self.game();
         (game != 0 || apps >= 2 || (!source.device.is_empty() && apps >= 1)).then_some(game)
     }
@@ -250,7 +264,7 @@ impl PipeHandle {
     fn run(
         mut self,
         source: &AudioSource,
-        split: &Split,
+        mut split: Split,
         stop: &AtomicBool,
         muted: &AtomicBool,
         level: &AtomicU32,
@@ -289,6 +303,9 @@ impl PipeHandle {
         let gain = source.volume as f32 / 100.0;
         let is_system = source.kind == "system";
         let mut sig = split.signature();
+        let mut watch = Instant::now();
+        let mut swap = Swap::None;
+        let mut fade = vec![0u8; BYTES];
         while !stop.load(Ordering::Relaxed) {
             let now = Instant::now();
             // Jeu ou appli qui gagne / perd sa piste : « Son du PC » suit sans attendre 2 s
@@ -300,16 +317,48 @@ impl PipeHandle {
                     retry = now;
                 }
             }
-            if now >= recheck {
+            // Messagerie privée ouverte, fermée ou relancée : la nouvelle capture s'ouvre à côté (sans arrêter
+            // celle-ci) puis prend la suite, sans trou ni décalage.
+            if is_system && now >= watch {
+                watch = now + WATCH;
+                let private = util::private_pids(&util::processes_within(WATCH / 2));
+                if private != split.private {
+                    log::info!("son du PC : {} messagerie(s) privée(s) à écarter", private.len());
+                    split.private = private;
+                    match &stream {
+                        // Somme des applications : la liste suit, sans rien rouvrir
+                        Some(Stream::Others(o)) if split.others_for(source) == Some(o.game) => recheck = now,
+                        Some(_) => swap = Swap::open(source, &split),
+                        None => retry = now,
+                    }
+                }
+            }
+            if let Swap::Opening(rx) = &swap {
+                match rx.try_recv() {
+                    Ok(Some(mut s)) => {
+                        // Le son arrivé pendant l'ouverture ferait 30 à 40 ms de retard sur l'image
+                        s.0.flush();
+                        swap = Swap::Ready(s.0, now + OVERLAP);
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    // Ouverture impossible : plutôt du silence que le son d'une messagerie privée
+                    _ => {
+                        swap = Swap::None;
+                        stream = None;
+                        retry = now;
+                    }
+                }
+            }
+            if now >= recheck && matches!(swap, Swap::None) {
                 recheck = next_check(now);
-                if stream.as_mut().is_some_and(|c| !c.still_valid(source, split)) {
+                if stream.as_mut().is_some_and(|c| !c.still_valid(source, &split)) {
                     stream = None;
                 }
             }
-            if stream.is_none() && now >= retry {
+            if stream.is_none() && now >= retry && matches!(swap, Swap::None) {
                 retry = next_check(now);
                 heard = false;
-                stream = Stream::open(source, split).unwrap_or_else(|e| {
+                stream = Stream::open(source, &split).unwrap_or_else(|e| {
                     log::debug!("source {} indisponible : {e:#}", source.label);
                     None
                 });
@@ -321,6 +370,18 @@ impl PipeHandle {
             {
                 stream = None;
                 packet.fill(0);
+            }
+            if let Swap::Ready(new, at) = &mut swap {
+                fade.fill(0);
+                let ok = new.read(&mut fade).is_ok();
+                if !ok || now >= *at || stream.is_none() {
+                    crossfade(&mut packet, &fade);
+                    stream = match std::mem::replace(&mut swap, Swap::None) {
+                        Swap::Ready(new, _) if ok => Some(new),
+                        _ => None,
+                    };
+                    recheck = now;
+                }
             }
             if is_game {
                 if !heard && stream.is_some() && packet.iter().any(|b| *b != 0) {
@@ -362,12 +423,55 @@ impl PipeHandle {
     }
 }
 
+/// Passage d'une capture à une autre, sans arrêter la première tant que la seconde n'est pas prête.
+enum Swap {
+    None,
+    /// Ouverture en cours dans un fil à part (Windows peut y mettre plusieurs dizaines de ms)
+    Opening(Receiver<Option<Handover>>),
+    /// Ouverte : lue en même temps que l'ancienne jusqu'à cette heure
+    Ready(Stream, Instant),
+}
+
+/// SAFETY : les objets WASAPI sont créés et utilisés dans des fils du même appartement COM (multifil) ; un seul fil
+/// s'en sert à la fois, celui qui ouvre les donne à celui qui lit.
+struct Handover(Stream);
+unsafe impl Send for Handover {}
+
+impl Swap {
+    fn open(source: &AudioSource, split: &Split) -> Self {
+        let (tx, rx) = channel();
+        let (source, split) = (source.clone(), split.clone());
+        let started = thread::Builder::new().name("audio bascule".into()).spawn(move || {
+            let _ = wasapi::initialize_mta().ok();
+            let stream = Stream::open(&source, &split).unwrap_or_else(|e| {
+                log::warn!("son du PC sans la messagerie privée : {e:#}");
+                None
+            });
+            let _ = tx.send(stream.map(Handover));
+        });
+        // Fil impossible à lancer : `rx` est déjà fermé, traité comme une ouverture ratée
+        drop(started);
+        Self::Opening(rx)
+    }
+}
+
+/// Fondu de `packet` (ancienne capture) vers `new` sur la durée du paquet.
+fn crossfade(packet: &mut [u8], new: &[u8]) {
+    let n = (packet.len() / 8).max(1) as f32;
+    for (i, (o, w)) in packet.chunks_exact_mut(4).zip(new.chunks_exact(4)).enumerate() {
+        let k = (i / 2 + 1) as f32 / n;
+        let v = f32::from_le_bytes([o[0], o[1], o[2], o[3]]) * (1.0 - k) + f32::from_le_bytes([w[0], w[1], w[2], w[3]]) * k;
+        o.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 /// Ce qu'une piste lit : une seule capture, ou (« Son du PC » quand le jeu a sa piste) la somme des
 /// applications qui font du son, sauf le jeu et les applications à piste propre. Windows ne sait
 /// exclure qu'UN processus par capture : impossible d'enlever à la fois le jeu et Discord autrement.
 enum Stream {
     One(Capture),
     Others(Others),
+    Guarded(Guarded),
 }
 
 impl Stream {
@@ -380,13 +484,14 @@ impl Stream {
                 log::info!("piste Jeu : {}#{pid}", procs.iter().find(|p| p.pid == pid).map_or("?", |p| p.exe.as_str()));
                 Ok(Some(Self::One(c)))
             }
+            "system" if !split.private.is_empty() && !can_exclude() => Ok(Some(Self::Guarded(Guarded::open(source)?))),
             _ if split.others_for(source).is_some() => {
                 let game = split.others_for(source).unwrap_or(0);
                 let mut o = Others { game, device: source.device.clone(), parts: Vec::new(), last: Vec::new(), scratch: vec![0u8; BYTES] };
                 o.refresh(&split.live_apps());
                 Ok(Some(Self::Others(o)))
             }
-            _ => Ok(Capture::open(source, if source.kind == "system" && source.device.is_empty() { split.first_app() } else { None })?.map(Self::One)),
+            _ => Ok(Capture::open(source, split.excluded(source))?.map(Self::One)),
         }
     }
 
@@ -399,7 +504,8 @@ impl Stream {
             }
             // Le jeu ou une 2e appli vient d'avoir sa piste : on passe à « tout sauf ces pistes »
             Self::One(_) if want.is_some() => false,
-            Self::One(c) => c.still_valid(source, if source.kind == "system" && source.device.is_empty() { split.first_app() } else { None }),
+            Self::One(c) => c.still_valid(source, split.excluded(source)),
+            Self::Guarded(g) => !split.private.is_empty() && g.capture.still_valid(source, None),
             Self::Others(o) => {
                 if want != Some(o.game) {
                     return false;
@@ -414,7 +520,64 @@ impl Stream {
         match self {
             Self::One(c) => c.read(out),
             Self::Others(o) => o.read(out),
+            Self::Guarded(g) => g.read(out),
         }
+    }
+
+    /// Jette ce qui attend déjà (sauf 10 ms), pour repartir au plus près du direct.
+    fn flush(&mut self) {
+        match self {
+            Self::One(c) => c.flush(),
+            Self::Others(o) => o.parts.iter_mut().for_each(Capture::flush),
+            Self::Guarded(g) => g.capture.flush(),
+        }
+    }
+}
+
+/// Windows sait-il capter le son par processus ? Non avant Windows 10 2004 : rien ne peut alors être retiré.
+fn can_exclude() -> bool {
+    static YES: AtomicBool = AtomicBool::new(false);
+    if cfg!(debug_assertions) && std::env::var_os("REWIND_TEST_NO_EXCLUDE").is_some() {
+        return false;
+    }
+    if !YES.load(Ordering::Relaxed) && Capture::loopback(std::process::id(), String::new()).is_ok() {
+        YES.store(true, Ordering::Relaxed);
+    }
+    YES.load(Ordering::Relaxed)
+}
+
+/// Repli des Windows qui ne savent rien exclure : toute la sortie, coupée tant qu'une messagerie privée joue.
+struct Guarded {
+    capture: Capture,
+    device: String,
+    check: Instant,
+    playing: bool,
+}
+
+impl Guarded {
+    fn open(source: &AudioSource) -> Result<Self> {
+        let capture = Capture::open(source, None)?.context("sortie introuvable")?;
+        Ok(Self { capture, device: source.device.clone(), check: Instant::now(), playing: true })
+    }
+
+    fn read(&mut self, out: &mut [u8]) -> Result<()> {
+        let now = Instant::now();
+        if now >= self.check {
+            self.check = now + Duration::from_millis(50);
+            let procs = util::processes_cached();
+            let private = util::private_pids(&procs);
+            // Sessions illisibles, ou processus trop récent pour être connu : dans le doute, coupé
+            self.playing = session_list(&self.device, true).is_none_or(|sessions| {
+                sessions.iter().any(|s| {
+                    !procs.iter().any(|p| p.pid == *s) || private.contains(s) || ancestors(&procs, *s).iter().any(|a| private.contains(a))
+                })
+            });
+        }
+        self.capture.read(out)?;
+        if self.playing {
+            out.fill(0);
+        }
+        Ok(())
     }
 }
 
@@ -436,7 +599,8 @@ impl Others {
         // Liste des sessions illisible (sortie débranchée, erreur passagère) : on garde ce qui est capté
         let Some(sessions) = session_pids(&self.device) else { return };
         let procs = util::processes_cached();
-        let mut excluded: Vec<u32> = (self.game != 0).then_some(self.game).into_iter().collect();
+        let mut excluded = util::private_pids(&procs);
+        excluded.extend((self.game != 0).then_some(self.game));
         for a in apps {
             if let Some(pid) = root_of(&procs, a) {
                 excluded.push(pid);
@@ -489,14 +653,21 @@ impl Others {
 /// Processus qui ont une session son sur la sortie (Chrome, Spotify, Discord, le jeu…). `device` vide =
 /// sortie par défaut. None si Windows ne répond pas.
 fn session_pids(device: &str) -> Option<Vec<u32>> {
+    session_list(device, false)
+}
+
+/// Comme `session_pids` ; `active` : seulement ceux qui jouent en ce moment.
+fn session_list(device: &str, active: bool) -> Option<Vec<u32>> {
     let run = || -> Result<Vec<u32>> {
         let e = DeviceEnumerator::new()?;
         let device = if device.is_empty() { e.get_default_device(Direction::Render)? } else { e.get_device(device)? };
         let list = device.get_iaudiosessionmanager()?.get_audiosessionenumerator()?;
         let mut pids = Vec::new();
         for i in 0..list.get_count()? {
-            if let Ok(pid) = list.get_session(i).and_then(|s| s.get_process_id())
+            if let Ok(session) = list.get_session(i)
+                && let Ok(pid) = session.get_process_id()
                 && pid != 0
+                && (!active || matches!(session.get_state(), Ok(SessionState::Active)))
                 && !pids.contains(&pid)
             {
                 pids.push(pid);
@@ -513,6 +684,15 @@ fn root_of(procs: &[util::ProcessInfo], exe: &str) -> Option<u32> {
     let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
     let matching: Vec<&util::ProcessInfo> = procs.iter().filter(|p| p.exe.to_ascii_lowercase() == exe).collect();
     matching.iter().find(|p| !matching.iter().any(|q| q.pid == p.parent)).or(matching.first()).map(|p| p.pid)
+}
+
+/// Processus de la piste d'une application. Jamais une messagerie privée, même visée par son WebView2.
+fn app_pid(exe: &str) -> Option<u32> {
+    if util::is_private_app(exe) {
+        return None;
+    }
+    let pid = util::root_process(exe)?;
+    (!util::private_pids(&util::processes_cached()).contains(&pid)).then_some(pid)
 }
 
 /// Parents d'un processus (au plus 64, sans boucle).
@@ -570,15 +750,15 @@ impl Capture {
         Ok(Self { client, packets, queue: VecDeque::with_capacity(BYTES * 8), key, pid })
     }
 
-    fn open(source: &AudioSource, exclude: Option<&str>) -> Result<Option<Self>> {
-        let excluded = exclude.and_then(util::root_process);
+    /// `exclude` : processus retiré de « Son du PC » (voir `Split::excluded`).
+    fn open(source: &AudioSource, exclude: Option<u32>) -> Result<Option<Self>> {
         let (client, key, pid) = match source.kind.as_str() {
-            "system" if excluded.is_some() => {
-                let pid = excluded.unwrap_or_default();
+            "system" if exclude.is_some() => {
+                let pid = exclude.unwrap_or_default();
                 (AudioClient::new_application_loopback_client(pid, false)?, format!("x{pid}"), 0)
             }
             "app" => {
-                let Some(pid) = util::root_process(&source.app) else { return Ok(None) };
+                let Some(pid) = app_pid(&source.app) else { return Ok(None) };
                 (AudioClient::new_application_loopback_client(pid, true)?, pid.to_string(), pid)
             }
             kind => {
@@ -595,18 +775,15 @@ impl Capture {
         Ok(Some(Self::start(client, key, pid)?))
     }
 
-    fn still_valid(&self, source: &AudioSource, exclude: Option<&str>) -> bool {
-        if source.kind == "system" && exclude.is_some() {
-            let now = exclude.and_then(util::root_process).map(|p| format!("x{p}"));
-            let was_excluding = self.key.starts_with('x');
-            match now {
-                Some(k) => return k == self.key,
-                None if was_excluding => return false,
-                None => {}
-            }
+    fn still_valid(&self, source: &AudioSource, exclude: Option<u32>) -> bool {
+        // Capture « sauf X » alors que X n'est plus à retirer : sa clé n'est jamais un périphérique, donc rouverte
+        if source.kind == "system"
+            && let Some(pid) = exclude
+        {
+            return self.key == format!("x{pid}");
         }
         match source.kind.as_str() {
-            "app" => util::root_process(&source.app).is_some_and(|pid| pid.to_string() == self.key),
+            "app" => app_pid(&source.app).is_some_and(|pid| pid.to_string() == self.key),
             kind if source.device.is_empty() => {
                 let direction = if kind == "mic" { Direction::Capture } else { Direction::Render };
                 DeviceEnumerator::new()
@@ -616,6 +793,16 @@ impl Capture {
             }
             _ => true,
         }
+    }
+
+    fn flush(&mut self) {
+        while self.packets.get_next_packet_size().is_ok_and(|n| n.unwrap_or_default() > 0) {
+            if self.packets.read_from_device_to_deque(&mut self.queue).is_err() {
+                break;
+            }
+        }
+        // 10 ms de réserve, pour ne pas manquer de son au premier retard de Windows
+        self.queue.drain(..self.queue.len().saturating_sub(BYTES) / 8 * 8);
     }
 
     fn read(&mut self, out: &mut [u8]) -> Result<()> {
@@ -675,6 +862,54 @@ mod tests {
         assert!(got.contains(&30) && !got.contains(&31), "{got:?}");
         assert!(!got.contains(&41), "Discord a sa piste : {got:?}");
         assert!(got.contains(&50), "{got:?}");
+    }
+
+    /// Messagerie privée : retirée de « Son du PC » avec tout l'arbre de son WebView2, sans toucher au reste.
+    #[test]
+    fn messagerie_privee_jamais_dans_le_son_du_pc() {
+        let procs = vec![
+            p(4, 1, "explorer.exe"),
+            p(20, 4, "cs2.exe"),
+            p(30, 4, "chrome.exe"),
+            p(50, 4, "declined.exe"),
+            p(51, 50, "msedgewebview2.exe"),
+            p(52, 51, "msedgewebview2.exe"),
+            p(60, 4, "autre.exe"),
+            p(61, 60, "msedgewebview2.exe"),
+        ];
+        let mut excluded = util::private_pids(&procs);
+        excluded.push(20);
+        assert_eq!(pick_others(&procs, &[20, 30, 52, 61], &excluded), vec![30, 61]);
+
+        let split = |private: &[u32], discord: bool| Split {
+            apps: vec![("Discord.exe".into(), Arc::new(AtomicBool::new(discord)))],
+            game_track: true,
+            game_live: Arc::new(AtomicU32::new(0)),
+            private: private.to_vec(),
+        };
+        let pc = AudioSource::default();
+        let chosen = AudioSource { device: "casque".into(), ..Default::default() };
+        // Fermée : rien ne change
+        assert_eq!((split(&[], false).others_for(&pc), split(&[], false).excluded(&pc)), (None, None));
+        // Seule à écarter : une capture « tout sauf elle »
+        assert_eq!((split(&[51], false).others_for(&pc), split(&[51], false).excluded(&pc)), (None, Some(51)));
+        // Avec Discord, ou sur une sortie choisie à la main : somme des autres applications
+        assert_eq!(split(&[51], true).others_for(&pc), Some(0));
+        assert_eq!(split(&[51], false).others_for(&chosen), Some(0));
+        // Le micro ne change jamais
+        let mic = AudioSource { kind: "mic".into(), ..Default::default() };
+        assert_eq!((split(&[51], false).others_for(&mic), split(&[51], false).excluded(&mic)), (None, None));
+    }
+
+    /// Fondu : part de l'ancienne capture, arrive pile sur la nouvelle.
+    #[test]
+    fn fondu_entre_deux_captures() {
+        let flat = |v: f32| v.to_le_bytes().repeat(BYTES / 4);
+        let mut packet = flat(1.0);
+        crossfade(&mut packet, &flat(-1.0));
+        let at = |i: usize| f32::from_le_bytes(packet[i * 4..i * 4 + 4].try_into().unwrap());
+        assert!(at(0) > 0.99 && at(0) == at(1), "gauche et droite ensemble");
+        assert_eq!(at(BYTES / 4 - 1), -1.0);
     }
 
     /// Contrôles des sources calés sur une grille commune : deux fils décalés visent le même instant.

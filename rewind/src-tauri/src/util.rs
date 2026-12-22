@@ -411,11 +411,15 @@ static PROCESS_CACHE: parking_lot::Mutex<Option<(std::time::Instant, std::sync::
 /// toutes les 2 s pendant une partie. Les fils audio regardent maintenant au même moment (audio.rs) et partagent
 /// la même photo. Pour une liste prise à l'instant même : `processes()`.
 pub fn processes_cached() -> std::sync::Arc<Vec<ProcessInfo>> {
-    const FRESH: std::time::Duration = std::time::Duration::from_secs(1);
+    processes_within(std::time::Duration::from_secs(1))
+}
+
+/// Comme `processes_cached`, avec une photo vieille de `fresh` au plus.
+pub fn processes_within(fresh: std::time::Duration) -> std::sync::Arc<Vec<ProcessInfo>> {
     // Verrou gardé pendant la photo : un fil qui arrive en même temps attend celle-ci au lieu d'en refaire une
     let mut cache = PROCESS_CACHE.lock();
     if let Some((at, list)) = cache.as_ref()
-        && at.elapsed() < FRESH
+        && at.elapsed() < fresh
     {
         return std::sync::Arc::clone(list);
     }
@@ -443,6 +447,33 @@ fn root_in(all: &[ProcessInfo], exe: &str) -> Option<u32> {
         .find(|p| !pids.contains(&p.parent))
         .or(matching.first())
         .map(|p| p.pid)
+}
+
+/// Messageries privées : ni leur image ni leur son ne vont dans un clip (2026-12-22).
+const PRIVATE_APPS: &[&str] = &["declined.exe"];
+
+pub fn is_private_app(exe: &str) -> bool {
+    let exe = exe.trim().to_ascii_lowercase();
+    let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
+    // Essai sans toucher à la messagerie ouverte sur le PC : REWIND_TEST_PRIVATE_APP désigne celle à écarter
+    if cfg!(debug_assertions)
+        && let Ok(test) = std::env::var("REWIND_TEST_PRIVATE_APP")
+    {
+        return exe == test.to_ascii_lowercase();
+    }
+    PRIVATE_APPS.contains(&exe.as_str())
+}
+
+/// Processus qui font le son des messageries privées ouvertes. Leur interface est une page WebView2 : le son sort de
+/// msedgewebview2.exe, que Windows ne rattache PAS à leur arbre pour la capture par processus. Viser declined.exe
+/// n'enlève donc rien : il faut viser son msedgewebview2.exe enfant direct.
+pub fn private_pids(procs: &[ProcessInfo]) -> Vec<u32> {
+    let apps: Vec<u32> = procs.iter().filter(|p| is_private_app(&p.exe)).map(|p| p.pid).collect();
+    procs
+        .iter()
+        .filter(|p| apps.contains(&p.parent) && p.exe.eq_ignore_ascii_case("msedgewebview2.exe"))
+        .map(|p| p.pid)
+        .collect()
 }
 
 /// L'application tourne-t-elle, à l'instant même ? (Démarrage de la capture d'une fenêtre : avec une liste en
@@ -560,7 +591,7 @@ const NOT_GAMES: &[&str] = &[
 /// Jeu connu, ou appli plein écran qui n'est ni un navigateur, ni un lecteur vidéo, ni le bureau.
 pub fn is_game(exe: &str, fullscreen: bool) -> bool {
     let lower = exe.to_ascii_lowercase();
-    KNOWN_GAMES.contains(&lower.as_str()) || (fullscreen && !NOT_GAMES.contains(&lower.as_str()))
+    KNOWN_GAMES.contains(&lower.as_str()) || (fullscreen && !NOT_GAMES.contains(&lower.as_str()) && !is_private_app(&lower))
 }
 
 /// Application au premier plan (pour savoir quel jeu/appli est filmé).
@@ -873,6 +904,7 @@ mod tests {
         assert_eq!(friendly_app("SearchHost.exe"), "Bureau");
         assert_eq!(friendly_app("StartMenuExperienceHost.exe"), "Bureau");
         assert!(!is_game("rewind.exe", true), "Rewind lui-même : non");
+        assert!(!is_game("Declined.exe", true), "messagerie privée en plein écran : jamais un jeu");
     }
 
     #[test]
@@ -915,6 +947,23 @@ mod tests {
         let b = processes_cached();
         assert!(std::sync::Arc::ptr_eq(&a, &b), "même photo dans la seconde");
         assert!(a.iter().any(|p| p.pid == std::process::id()), "la photo contient le test lui-même");
+    }
+
+    /// Messagerie privée : c'est son WebView2 enfant direct qui fait le son, pas celui d'une autre appli.
+    #[test]
+    fn son_des_messageries_privees() {
+        let p = |pid, parent, exe: &str| ProcessInfo { pid, parent, exe: exe.into() };
+        let procs = vec![
+            p(4, 1, "explorer.exe"),
+            p(50, 4, "Declined.exe"),
+            p(51, 50, "msedgewebview2.exe"),
+            p(52, 51, "msedgewebview2.exe"),
+            p(60, 4, "rewind.exe"),
+            p(61, 60, "msedgewebview2.exe"),
+        ];
+        assert_eq!(private_pids(&procs), vec![51]);
+        assert!(private_pids(&procs[4..]).is_empty());
+        assert!(is_private_app("declined") && is_private_app(" DECLINED.EXE ") && !is_private_app("discord.exe"));
     }
 
     /// Racine d'une application : le processus dont le parent n'est pas de la même application.

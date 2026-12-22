@@ -574,8 +574,9 @@ impl Recorder {
         if self.apps.back().is_none_or(|(t, _)| now - t >= 1.0)
             && let Some(fg) = util::foreground()
             && !fg.exe.eq_ignore_ascii_case("rewind.exe")
+            && !util::is_private_app(&fg.exe)
         {
-            // Rewind lui-même ne compte pas : on garde l'application vue juste avant
+            // Rewind lui-même et les messageries privées ne comptent pas : on garde l'application vue juste avant
             self.apps.push_back((now, fg.exe));
         }
         let keep = self.retention() + 60.0;
@@ -875,6 +876,9 @@ impl Recorder {
         // Source vidéo
         let target = if s.capture_mode == "window" && !s.window_exe.trim().is_empty() {
             let exe = s.window_exe.trim();
+            if util::is_private_app(exe) {
+                bail!("{exe} est une messagerie privée : Rewind ne la filme pas.");
+            }
             if !util::process_running(exe) {
                 bail!("La fenêtre de {exe} n'est pas ouverte : en attente…");
             }

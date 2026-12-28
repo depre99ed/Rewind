@@ -92,9 +92,11 @@
     const p = P.pieces[idx];
     if (!p) return;
     s.idx = idx;
-    if (s.path !== p.path) {
+    // L'adresse change aussi quand le même fichier a été raccourci sur place
+    const url = fileUrl(p.path);
+    if (s.path !== p.path || s.el.getAttribute("src") !== url) {
       s.path = p.path;
-      s.el.src = fileUrl(p.path);
+      s.el.src = url;
     }
   }
   function sync(s: Slot, idx: number, t: number, play: boolean) {

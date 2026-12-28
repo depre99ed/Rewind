@@ -67,8 +67,14 @@ class MediaCache {
     setTimeout(() => this.asked.delete(key), 30_000);
   }
   /** Fichier modifié sur place (« Raccourcir ») : ses infos seront relues. */
-  forget(path: string) {
+  forget(path: string, clipId = "") {
     for (const k of [...this.asked]) if (k === path || k.endsWith(":" + path)) this.asked.delete(k);
+    // Touches à l'écran : recoupées avec le fichier, à relire aussi
+    if (clipId) {
+      this.asked.delete("inputs:" + clipId);
+      const { [clipId]: _, ...rest } = this.inputs;
+      this.inputs = rest;
+    }
     const drop = <T,>(r: Record<string, T>) => {
       if (!(path in r)) return r;
       const c = { ...r };

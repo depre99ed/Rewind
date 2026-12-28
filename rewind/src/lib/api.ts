@@ -371,7 +371,17 @@ export type MedalInfo = { found: boolean; installed: boolean; folder: string; fo
 /** Jeux lancés en administrateur : leurs touches ne sont visibles qu'avec l'assistant. */
 export type AdminInput = { game_admin: boolean; helper: boolean; enabled: boolean; rewind_admin: boolean };
 
-export const fileUrl =(path: string) => (!path ? "" : path.startsWith("/mock/") || path.startsWith("data:") ? path : convertFileSrc(path));
+/** Fichiers réécrits sur place (« Raccourcir ») : même nom, donc même adresse, et le lecteur de la fenêtre
+ *  garderait l'ancienne version en mémoire (ancienne durée affichée, vidéo illisible jusqu'à la fermeture).
+ *  Un numéro de version dans l'adresse le force à relire le fichier. */
+const fileVersions = new Map<string, number>();
+export const fileChanged = (path: string) => void fileVersions.set(path, Date.now());
+export const fileUrl = (path: string) => {
+  if (!path) return "";
+  if (path.startsWith("/mock/") || path.startsWith("data:")) return path;
+  const v = fileVersions.get(path);
+  return convertFileSrc(path) + (v ? `?v=${v}` : "");
+};
 
 const KIND_FR: Record<string, string> = {
   kill: "Kill",

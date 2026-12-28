@@ -5,7 +5,8 @@
   } from "@lucide/svelte";
   import { app } from "$lib/state.svelte";
   import { friends } from "$lib/friends.svelte";
-  import { api, fileUrl, formatDuration, formatSize, relativeDate, gameTone, badges, KIND_LABEL, type Clip, type InputEvent, gameLabel } from "$lib/api";
+  import { untrack } from "svelte";
+  import { api, fileUrl, fileChanged, formatDuration,formatSize, relativeDate, gameTone, badges, KIND_LABEL, type Clip, type InputEvent, gameLabel } from "$lib/api";
   import KeysOverlay from "./KeysOverlay.svelte";
   import MomentIcon from "./MomentIcon.svelte";
   import CollectionPicker from "./CollectionPicker.svelte";
@@ -91,6 +92,7 @@
   async function saveTrim() {
     if (!trim || trimSaving) return;
     const { start, end } = trim;
+    const { id, path } = clip; // le clip coupé, même si on en ouvre un autre pendant l'enregistrement
     if (start <= 0.05 && end >= total - 0.05) { trim = null; return; }
     trimSaving = true;
     // Le lecteur lâche le fichier (Windows refuse de remplacer une vidéo ouverte)
@@ -98,20 +100,39 @@
     video?.removeAttribute("src");
     video?.load();
     try {
-      const c = await api.shortenClip(clip.id, start, end);
+      const c = await api.shortenClip(id, start, end);
+      fileChanged(c.path); // avant updateClip : le nouveau lecteur doit partir sur la nouvelle adresse
       app.updateClip(c);
-      // Le Studio relira ce fichier (durée, vignettes, forme d'onde) au lieu de garder l'ancienne version
-      media.forget(c.path);
-      trim = null;
+      // Le Studio relira ce fichier (durée, vignettes, forme d'onde, touches) au lieu de garder l'ancienne version
+      media.forget(c.path, id);
+      if (clip.id === id) trim = null;
       app.toast("ok", t("Clip raccourci"), t("{n} gardées · l'original est dans la Corbeille de Windows.", { n: formatDuration(c.duration) }));
     } catch (e) {
+      // Le fichier a pu être remplacé avant l'échec : on le relit dans tous les cas
+      fileChanged(path);
+      media.forget(path, id);
       app.toast("err", t("Raccourcissement impossible"), String(e));
     } finally {
       trimSaving = false;
-      dir = 0;
-      reload++;
+      if (clip.id === id) {
+        dir = 0;
+        reload++;
+      }
     }
   }
+  // Autre clip à l'écran : le passage choisi ne le concerne pas (« Enregistrer » aurait coupé celui-là)
+  const clipId = $derived(clip.id);
+  $effect.pre(() => {
+    clipId;
+    untrack(() => { trim = null; trimDrag = null; });
+  });
+  // Nouveau lecteur (autre clip, fichier raccourci) : on oublie la durée et la position de l'ancien, la durée
+  // de la fiche s'affiche en attendant que la vidéo annonce la sienne
+  const source = $derived(`${clip.id}|${clip.size}|${reload}`);
+  $effect.pre(() => {
+    source;
+    untrack(() => { duration = 0; time = 0; });
+  });
   let tagMenu = $state(false);
 
   const isShot = $derived(clip.kind === "screenshot");
@@ -266,7 +287,7 @@
       {#if isShot}
         {#key clip.id}<img src={fileUrl(clip.path)} alt={clip.title} />{/key}
       {:else}
-        {#key `${clip.id}|${clip.size}|${reload}`}
+        {#key source}
           <!-- svelte-ignore a11y_media_has_caption -->
           <video
             bind:this={video}

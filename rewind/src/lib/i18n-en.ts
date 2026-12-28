@@ -370,6 +370,8 @@ export const EN: Record<string, string> = {
   // --- Page du clip
   "Renommage impossible": "Could not rename",
   "Envoyé sur Discord": "Sent to Discord",
+  "Envoyé sur Declined": "Sent to Declined",
+  "Adresse du webhook": "Webhook address",
   "Compressé automatiquement avant l'envoi.": "Compressed automatically before sending.",
   "Envoi impossible": "Could not send",
   "Envoyer ce clip à la Corbeille ?": "Move this clip to the Recycle Bin?",
@@ -624,7 +626,7 @@ export const EN: Record<string, string> = {
   "Ex. Rewind\\Counter-Strike 2\\…": "E.g. Rewind\\Counter-Strike 2\\…",
   "Rien n'est jamais supprimé définitivement : la suppression envoie à la Corbeille de Windows.": "Nothing is ever deleted permanently: deleting sends to the Windows Recycle Bin.",
   "Partage": "Sharing",
-  "Le plus simple : « Copier pour Discord » dans un clip, puis Ctrl+V dans n'importe quelle conversation. Pour envoyer en un clic sur un salon, ajoute son webhook (Paramètres du salon → Intégrations → Webhooks → Copier l'URL).": "Easiest: “Copy for Discord” on a clip, then Ctrl+V in any conversation. To send to a channel in one click, add its webhook (Channel settings → Integrations → Webhooks → Copy URL).",
+  "Le plus simple : « Copier pour Discord » dans un clip, puis Ctrl+V dans n'importe quelle conversation. Pour envoyer en un clic sur un salon, ajoute son webhook. Discord : Paramètres du salon → Intégrations → Webhooks → Copier l'URL. Declined : Paramètres du serveur → Webhooks → Copier l'adresse ; le clip part alors en qualité d'origine, sans compression.": "Easiest: “Copy for Discord” on a clip, then Ctrl+V in any conversation. To send to a channel in one click, add its webhook. Discord: Channel settings → Integrations → Webhooks → Copy URL. Declined: Server settings → Webhooks → Copy address; the clip is then sent in its original quality, uncompressed.",
   "Nom": "Name",
   "Ajouter un webhook": "Add a webhook",
   "Taille maximale": "Max size",

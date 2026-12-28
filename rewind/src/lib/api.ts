@@ -258,7 +258,7 @@ export const api = {
   /** Raccourcit le clip sur place (même fichier ; l'original va dans la Corbeille) */
   shortenClip: (id: string, start: number, end: number) => invoke<Clip>("clip_shorten", { id, start, end }),
   shareDiscord: (id: string, webhook: number, message: string) =>
-    invoke<{ url: string; compressed: boolean }>("share_discord", { id, webhook, message }),
+    invoke<{ url: string; compressed: boolean; to: "Discord" | "Declined" }>("share_discord", { id, webhook, message }),
   hardware: () => invoke<Hardware>("get_hardware"),
   cs2Info: () => invoke<Cs2Info>("cs2_info"),
   cs2Install: () => invoke<string[]>("cs2_install"),

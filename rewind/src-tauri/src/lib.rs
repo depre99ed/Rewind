@@ -1471,6 +1471,8 @@ fn voiceover_stop() -> Res<studio::VoiceOver> {
 struct ShareResult {
     url: String,
     compressed: bool,
+    /// « Discord » ou « Declined ».
+    to: &'static str,
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,19 +1689,22 @@ async fn share_discord(app: AppHandle, id: String, webhook: usize, message: Stri
     let (source, url) = {
         let state = app.state::<AppState>();
         let source = state.library.lock().get(&id).cloned().ok_or("Clip introuvable")?;
-        let url = state.settings.lock().webhooks.get(webhook).map(|w| w.url.clone()).ok_or("Ajoute d'abord un webhook Discord dans les réglages.")?;
+        let url = state.settings.lock().webhooks.get(webhook).map(|w| w.url.clone()).ok_or("Ajoute d'abord un webhook dans les réglages.")?;
         (source, url)
     };
     tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<ShareResult> {
+        // Declined n'a pas la limite de Discord : le clip part dans sa qualité d'origine.
+        let target = share::Target::of(&url).ok_or_else(|| anyhow::anyhow!("Ce lien n'est pas un webhook Discord ou Declined."))?;
+        let limit = target.limit_mb();
         let mut path = PathBuf::from(&source.path);
         let mut compressed = false;
         let size_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1_048_576.0;
         let cleanup;
-        if size_mb > share::DISCORD_LIMIT_MB - 0.3 && source.kind != "screenshot" {
+        if size_mb > limit - 0.3 && source.kind != "screenshot" {
             // Même préparation que « Copier pour Discord » (taille vérifiée avant l'envoi, audit 0.4.12),
             // dans un dossier de travail : jamais le clip d'origine supprimé
             let dir = util::data_dir().join("discord");
-            let f = editor::prepare_for_discord(&path, share::DISCORD_LIMIT_MB - 0.6, &dir, &progress_fn(&app, "compress"))?;
+            let f = editor::prepare_for_discord(&path, limit - 0.6, &dir, &progress_fn(&app, "compress"))?;
             compressed = f.compressed;
             cleanup = f.compressed.then(|| f.path.clone());
             path = f.path;
@@ -1712,7 +1717,7 @@ async fn share_discord(app: AppHandle, id: String, webhook: usize, message: Stri
             let _ = std::fs::remove_file(p);
         }
         let _ = app.emit("edit-progress", Progress { op: "upload".into(), value: 1.0 });
-        Ok(ShareResult { url: result?, compressed })
+        Ok(ShareResult { url: result?, compressed, to: target.name() })
     })
     .await
     .map_err(err)?

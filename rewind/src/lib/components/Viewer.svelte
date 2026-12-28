@@ -225,7 +225,7 @@
     sending = true;
     try {
       const r = await api.shareDiscord(clip.id, hook, message);
-      app.toast("ok", t("Envoyé sur Discord"), r.compressed ? t("Compressé automatiquement avant l'envoi.") : undefined);
+      app.toast("ok", r.to === "Declined" ? t("Envoyé sur Declined") : t("Envoyé sur Discord"), r.compressed ? t("Compressé automatiquement avant l'envoi.") : undefined);
       share = false;
       message = "";
     } catch (e) { app.toast("err", t("Envoi impossible"), String(e)); }

@@ -1,4 +1,4 @@
-//! Partage : envoi sur un salon Discord (webhook), copie du fichier dans le presse-papiers
+//! Partage : envoi sur un salon Discord ou Declined (webhook), copie du fichier dans le presse-papiers
 //! (Ctrl+V dans Discord l'envoie), ouverture dans l'Explorateur.
 
 use crate::util;
@@ -7,39 +7,96 @@ use std::{io::Read, path::Path};
 
 /// Limite d'envoi des webhooks Discord (serveur sans boost).
 pub const DISCORD_LIMIT_MB: f64 = 10.0;
+/// Declined garde un fichier pour un ami absent jusqu'à 1 Gio : en dessous, le clip part tel quel.
+pub const DECLINED_LIMIT_MB: f64 = 1000.0;
+
+/// Où mène un webhook. Declined parle comme Discord, mais sans sa limite de taille.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Discord,
+    Declined,
+}
+
+impl Target {
+    /// Reconnu à la forme de l'adresse, sans rien demander au réseau. Un webhook de Declined a pour identifiant
+    /// « w » et 32 chiffres hexadécimaux ; ceux de Discord ne sont que des chiffres.
+    pub fn of(url: &str) -> Option<Target> {
+        let (host, path) = url.trim().split_once("://")?.1.split_once('/')?;
+        let secure = url.trim().starts_with("https://");
+        let mut parts = path.strip_prefix("api/")?.split('/');
+        if parts.next()? != "webhooks" {
+            return None;
+        }
+        let (id, token) = (parts.next()?, parts.next()?);
+        if parts.next().is_some() || token.is_empty() || token.contains(['?', '#', '@']) {
+            return None;
+        }
+        if id.len() == 33 && id.starts_with('w') && id[1..].bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+            // En clair, seulement vers ce PC : ailleurs, le clip serait lisible en route.
+            let name = host.split_once(':').map_or(host, |(n, _)| n);
+            let local = matches!(name, "127.0.0.1" | "localhost") && url.trim().starts_with("http://");
+            return (!host.contains('@') && (secure || local)).then_some(Target::Declined);
+        }
+        (secure && matches!(host, "discord.com" | "discordapp.com" | "ptb.discord.com" | "canary.discord.com")).then_some(Target::Discord)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Discord => "Discord",
+            Target::Declined => "Declined",
+        }
+    }
+
+    pub fn limit_mb(self) -> f64 {
+        match self {
+            Target::Discord => DISCORD_LIMIT_MB,
+            Target::Declined => DECLINED_LIMIT_MB,
+        }
+    }
+}
 
 pub fn send_webhook(url: &str, file: &Path, message: &str) -> Result<String> {
-    if !(url.starts_with("https://discord.com/api/webhooks/")
-        || url.starts_with("https://discordapp.com/api/webhooks/")
-        || url.starts_with("https://ptb.discord.com/api/webhooks/")
-        || url.starts_with("https://canary.discord.com/api/webhooks/"))
-    {
-        bail!("Ce lien n'est pas un webhook Discord.");
-    }
-    let mut data = Vec::new();
-    std::fs::File::open(file)?.read_to_end(&mut data)?;
+    let Some(target) = Target::of(url) else { bail!("Ce lien n'est pas un webhook Discord ou Declined.") };
+    let (url, to) = (url.trim(), target.name());
+    let clip = std::fs::File::open(file)?;
+    let size = clip.metadata()?.len();
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "clip.mp4".into());
-    let ascii: String = name.chars().map(|c| if c.is_ascii() && c != '"' { c } else { '_' }).collect();
+    let ascii: String = name.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() && c != '"' { c } else { '_' }).collect();
     let mime = if name.to_lowercase().ends_with(".png") { "image/png" } else { "video/mp4" };
     let boundary = format!("----rewind{}", (util::now() * 1000.0) as u64);
     let payload = serde_json::json!({ "content": message, "username": "Rewind" }).to_string();
-    let mut body: Vec<u8> = Vec::with_capacity(data.len() + 1024);
-    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{payload}\r\n").as_bytes());
-    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{ascii}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
-    body.extend(&data);
-    body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{payload}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{ascii}\"\r\nContent-Type: {mime}\r\n\r\n"
+    );
+    let foot = format!("\r\n--{boundary}--\r\n");
+    let length = head.len() as u64 + size + foot.len() as u64;
+    // Au fil de l'eau : un clip de Declined part entier, il ne doit pas remplir la mémoire. Lu jusqu'à la taille
+    // annoncée, pas plus, même si le fichier grandit entre-temps.
+    let body = head.as_bytes().chain(clip.take(size)).chain(foot.as_bytes());
+    let wait = if target == Target::Declined { 900 } else { 300 };
     let response = ureq::post(&format!("{url}?wait=true"))
         .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-        .timeout(std::time::Duration::from_secs(300))
-        .send_bytes(&body);
+        .set("Content-Length", &length.to_string())
+        .timeout(std::time::Duration::from_secs(wait))
+        .send(body);
     match response {
-        Ok(r) => {
+        Ok(r) if r.status() < 300 => {
             let json: serde_json::Value = r.into_json().unwrap_or_default();
             Ok(json["attachments"][0]["url"].as_str().unwrap_or("").to_string())
         }
-        Err(ureq::Error::Status(413, _)) => bail!("Fichier trop lourd pour Discord : compresse-le d'abord."),
-        Err(ureq::Error::Status(code, r)) => bail!("Discord a refusé l'envoi ({code}) : {}", r.into_string().unwrap_or_default()),
-        Err(e) => bail!("Envoi impossible : {e}"),
+        Ok(r) => bail!("{to} a refusé l'envoi ({}).", r.status()),
+        Err(ureq::Error::Status(413, _)) => bail!("Fichier trop lourd pour {to} : compresse-le d'abord."),
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            let why = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| Some(v["message"].as_str()?.to_string())).unwrap_or(text);
+            bail!("{to} a refusé l'envoi ({code}) : {}", why.chars().take(200).collect::<String>())
+        }
+        // Le texte de l'erreur contient l'adresse entière, donc le secret du webhook : on ne montre que sa nature.
+        Err(ureq::Error::Transport(t)) if target == Target::Declined && t.kind() == ureq::ErrorKind::ConnectionFailed => {
+            bail!("Declined ne répond pas : ouvre-le sur ce PC. S'il est ouvert, recopie l'adresse depuis ses paramètres.")
+        }
+        Err(ureq::Error::Transport(t)) => bail!("Envoi impossible vers {to} : {}", t.kind()),
     }
 }
 
@@ -159,4 +216,46 @@ pub fn open_default(path: &Path) -> Result<()> {
         bail!("Ouverture impossible");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_webhook_est_reconnu_a_son_adresse() {
+        let w = format!("w{}", "0a".repeat(16));
+        for u in ["https://discord.com/api/webhooks/123456789/AbC-_1", "https://ptb.discord.com/api/webhooks/1/x", " https://discordapp.com/api/webhooks/1/x "] {
+            assert_eq!(Target::of(u), Some(Target::Discord), "{u}");
+        }
+        for u in [format!("http://127.0.0.1:47321/api/webhooks/{w}/jeton"), format!("http://localhost:5000/api/webhooks/{w}/jeton"), format!("https://clips.exemple.fr/api/webhooks/{w}/jeton")] {
+            assert_eq!(Target::of(&u), Some(Target::Declined), "{u}");
+        }
+        for u in [
+            // En clair hors de ce PC, ou adresse qui se fait passer pour lui.
+            format!("http://clips.exemple.fr/api/webhooks/{w}/jeton"),
+            format!("http://127.0.0.1.exemple.fr/api/webhooks/{w}/jeton"),
+            format!("http://127.0.0.1:1@exemple.fr/api/webhooks/{w}/jeton"),
+            format!("ftp://127.0.0.1/api/webhooks/{w}/jeton"),
+            format!("http://127.0.0.1:47321/api/webhooks/{w}"),
+            "http://discord.com/api/webhooks/1/x".into(),
+            "https://discord.com.exemple.fr/api/webhooks/1/x".into(),
+            "https://exemple.fr/api/webhooks/1/x".into(),
+            "https://discord.com/api/webhooks/1/x/messages".into(),
+            String::new(),
+        ] {
+            assert_eq!(Target::of(&u), None, "{u}");
+        }
+        assert!(Target::Declined.limit_mb() > 50.0 * Target::Discord.limit_mb());
+    }
+
+    /// Le vrai envoi, vers l'adresse donnée par REWIND_ESSAI_WEBHOOK, du fichier REWIND_ESSAI_CLIP.
+    #[test]
+    #[ignore = "demande un Declined d'essai ouvert"]
+    fn envoi_reel() {
+        let (url, clip) = (std::env::var("REWIND_ESSAI_WEBHOOK").unwrap(), std::env::var("REWIND_ESSAI_CLIP").unwrap());
+        send_webhook(&url, Path::new(&clip), "Depuis le vrai code de Rewind").unwrap();
+        let err = send_webhook(&format!("{url}faux"), Path::new(&clip), "").unwrap_err().to_string();
+        assert!(err.contains("Declined") && !err.contains("/api/webhooks/"), "{err}");
+    }
 }

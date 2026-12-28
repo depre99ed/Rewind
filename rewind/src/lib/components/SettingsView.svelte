@@ -564,12 +564,12 @@
             </div>
           {:else if section === "share"}
             <h2>{t("Partage")}</h2>
-            <p class="lead muted">{t("Le plus simple : « Copier pour Discord » dans un clip, puis Ctrl+V dans n'importe quelle conversation. Pour envoyer en un clic sur un salon, ajoute son webhook (Paramètres du salon → Intégrations → Webhooks → Copier l'URL).")}</p>
+            <p class="lead muted">{t("Le plus simple : « Copier pour Discord » dans un clip, puis Ctrl+V dans n'importe quelle conversation. Pour envoyer en un clic sur un salon, ajoute son webhook. Discord : Paramètres du salon → Intégrations → Webhooks → Copier l'URL. Declined : Paramètres du serveur → Webhooks → Copier l'adresse ; le clip part alors en qualité d'origine, sans compression.")}</p>
             <div class="group">
               {#each s.webhooks as w, i}
                 <div class="hook">
                   <input class="field" value={w.name} placeholder={t("Nom")} onchange={(e) => app.patch((x) => (x.webhooks[i].name = e.currentTarget.value))} />
-                  <input class="field url" type="password" value={w.url} placeholder="https://discord.com/api/webhooks/…" onchange={(e) => app.patch((x) => (x.webhooks[i].url = e.currentTarget.value.trim()))} />
+                  <input class="field url" type="password" value={w.url} placeholder={t("Adresse du webhook")} onchange={(e) => app.patch((x) => (x.webhooks[i].url = e.currentTarget.value.trim()))} />
                   <button class="btn icon ghost" aria-label={t("Retirer")} onclick={() => app.patch((x) => x.webhooks.splice(i, 1))}><Trash2 size={15} /></button>
                 </div>
               {/each}
